@@ -24,6 +24,10 @@ const {
   updateDriverStatus,
   deleteDriver,
   getDriverDetail360,
+  getCustomers,
+  getCustomerDetail360,
+  updateCustomerStatus,
+  deleteCustomer,
 } = require('../controllers/adminPanelController');
 
 // All panel routes are protected with protectAdmin
@@ -31,6 +35,12 @@ router.use(protectAdmin);
 
 // Dashboard
 router.get('/dashboard-stats', getDashboardStats);
+
+// Customers / Builders
+router.get('/customers', getCustomers);
+router.get('/customers/:id/detail360', getCustomerDetail360);
+router.put('/customers/:id/status', updateCustomerStatus);
+router.delete('/customers/:id', deleteCustomer);
 
 // Revenue & Commissions
 router.get('/revenue-commission', getRevenueCommissionStats);

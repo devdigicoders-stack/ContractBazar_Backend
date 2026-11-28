@@ -4,6 +4,7 @@ const Order = require('../models/Order');
 const SystemSettings = require('../models/SystemSettings');
 const Driver = require('../models/Driver');
 const Product = require('../models/Product');
+const Customer = require('../models/Customer');
 const { sendPushNotification } = require('../services/notificationService');
 
 // ==========================================
@@ -25,6 +26,7 @@ const getDashboardStats = async (req, res) => {
       totalVendorsCount,
       pendingVendorsCount,
       approvedVendorsCount,
+      totalCustomersCount,
       financialStats,
       weeklyStats,
       categoryStats,
@@ -51,7 +53,10 @@ const getDashboardStats = async (req, res) => {
       // 6. Approved Vendors
       Vendor.countDocuments({ status: 'Approved' }),
 
-      // 7. Overall Revenue & Commission
+      // 7. Total Customers
+      Customer.countDocuments(),
+
+      // 8. Overall Revenue & Commission
       Order.aggregate([
         {
           $group: {
@@ -140,6 +145,7 @@ const getDashboardStats = async (req, res) => {
         totalVendorsCount,
         pendingVendorsCount,
         approvedVendorsCount,
+        totalCustomersCount,
         totalRevenue,
         totalCommission,
         totalDeliveryCharges,
@@ -908,6 +914,183 @@ const getDriverDetail360 = async (req, res) => {
   }
 };
 
+// ==========================================
+// CUSTOMERS CONTROLLERS
+// ==========================================
+const getCustomers = async (req, res) => {
+  try {
+    const { search, userType, status } = req.query;
+    const filter = {};
+
+    if (status && status !== 'All') {
+      filter.isActive = status === 'Active';
+    }
+
+    if (userType && userType !== 'All') {
+      filter.userType = userType;
+    }
+
+    if (search && search.trim() !== '') {
+      const q = search.trim();
+      filter.$or = [
+        { fullName: { $regex: q, $options: 'i' } },
+        { mobileNumber: { $regex: q, $options: 'i' } },
+        { emailAddress: { $regex: q, $options: 'i' } },
+        { companyName: { $regex: q, $options: 'i' } },
+        { 'savedAddresses.fullAddress': { $regex: q, $options: 'i' } },
+        { 'savedAddresses.city': { $regex: q, $options: 'i' } },
+      ];
+    }
+
+    const customers = await Customer.find(filter).sort({ createdAt: -1 }).lean();
+
+    // Aggregate orders summary per customer by phone or customerId
+    const phones = customers.map((c) => c.mobileNumber).filter(Boolean);
+    const customerIds = customers.map((c) => c._id);
+
+    const orders = await Order.find({
+      $or: [
+        { customerPhone: { $in: phones } },
+        { customerId: { $in: customerIds } }
+      ]
+    }).select('customerPhone customerId totalAmount status createdAt').lean();
+
+    const statsMap = {};
+    orders.forEach((o) => {
+      const keyPhone = o.customerPhone;
+      const keyId = o.customerId ? o.customerId.toString() : null;
+
+      const recordStats = (k) => {
+        if (!k) return;
+        if (!statsMap[k]) {
+          statsMap[k] = { count: 0, totalSpend: 0, lastOrderDate: null };
+        }
+        statsMap[k].count += 1;
+        statsMap[k].totalSpend += (Number(o.totalAmount) || 0);
+        if (!statsMap[k].lastOrderDate || new Date(o.createdAt) > new Date(statsMap[k].lastOrderDate)) {
+          statsMap[k].lastOrderDate = o.createdAt;
+        }
+      };
+
+      if (keyPhone) recordStats(keyPhone);
+      if (keyId) recordStats(keyId);
+    });
+
+    const enrichedCustomers = customers.map((c) => {
+      const stByPhone = statsMap[c.mobileNumber];
+      const stById = statsMap[c._id.toString()];
+      const st = stByPhone || stById || { count: 0, totalSpend: 0, lastOrderDate: null };
+
+      return {
+        ...c,
+        ordersCount: st.count,
+        totalSpent: st.totalSpend,
+        lastOrderDate: st.lastOrderDate,
+        siteCount: (c.savedAddresses && c.savedAddresses.length) || 0,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      count: enrichedCustomers.length,
+      customers: enrichedCustomers,
+    });
+  } catch (error) {
+    console.error('[Get Customers Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const getCustomerDetail360 = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const customer = await Customer.findById(id).lean();
+    if (!customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    // Fetch all orders for this customer
+    const orders = await Order.find({
+      $or: [
+        { customerId: customer._id },
+        { customerPhone: customer.mobileNumber },
+      ],
+    }).sort({ createdAt: -1 }).lean();
+
+    let totalSpend = 0;
+    let deliveredOrders = 0;
+    let pendingOrders = 0;
+    let cancelledOrders = 0;
+
+    orders.forEach((o) => {
+      totalSpend += (Number(o.totalAmount) || 0);
+      if (o.status === 'Delivered') deliveredOrders++;
+      else if (['Pending', 'Confirmed', 'Dispatched', 'Out for Delivery'].includes(o.status)) pendingOrders++;
+      else if (o.status === 'Cancelled') cancelledOrders++;
+    });
+
+    return res.status(200).json({
+      success: true,
+      customer,
+      stats: {
+        totalOrders: orders.length,
+        deliveredOrders,
+        pendingOrders,
+        cancelledOrders,
+        totalSpend,
+      },
+      orders,
+    });
+  } catch (error) {
+    console.error('[Get Customer 360 Detail Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const updateCustomerStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isActive, fullName, emailAddress, companyName, gstNumber, userType } = req.body;
+
+    const customer = await Customer.findById(id);
+    if (!customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    if (typeof isActive === 'boolean') customer.isActive = isActive;
+    if (fullName !== undefined) customer.fullName = fullName;
+    if (emailAddress !== undefined) customer.emailAddress = emailAddress;
+    if (companyName !== undefined) customer.companyName = companyName;
+    if (gstNumber !== undefined) customer.gstNumber = gstNumber;
+    if (userType !== undefined) customer.userType = userType;
+
+    await customer.save();
+
+    return res.status(200).json({
+      success: true,
+      message: `Customer updated successfully (${customer.isActive ? 'Active' : 'Deactivated'})`,
+      customer,
+    });
+  } catch (error) {
+    console.error('[Update Customer Status Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const deleteCustomer = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const customer = await Customer.findByIdAndDelete(id);
+    if (!customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+    return res.status(200).json({ success: true, message: 'Customer removed successfully' });
+  } catch (error) {
+    console.error('[Delete Customer Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 module.exports = {
   getDashboardStats,
   getCategories,
@@ -931,4 +1114,8 @@ module.exports = {
   updateDriverStatus,
   deleteDriver,
   getDriverDetail360,
+  getCustomers,
+  getCustomerDetail360,
+  updateCustomerStatus,
+  deleteCustomer,
 };
