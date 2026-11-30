@@ -47,10 +47,10 @@ router.post('/', protectVendor, async (req, res) => {
       profilePhoto,
     } = req.body;
 
-    if (!name || !phone || !vehicleNumber) {
+    if (!name || !phone) {
       return res.status(400).json({
         success: false,
-        message: 'Driver name, phone number, and vehicle number are required',
+        message: 'Driver name and 10-digit mobile number are required',
       });
     }
 
@@ -70,17 +70,18 @@ router.post('/', protectVendor, async (req, res) => {
       vendorName: req.vendor.businessName,
       name: name.trim(),
       phone: cleanPhone,
-      vehicleType: vehicleType || 'Tractor-Trolley',
-      vehicleNumber: vehicleNumber.trim().toUpperCase(),
-      drivingLicenseNumber: drivingLicenseNumber ? drivingLicenseNumber.trim().toUpperCase() : 'DL-PENDING',
+      vehicleType: vehicleType || 'Three-Wheeler / Thela',
+      vehicleNumber: vehicleNumber ? vehicleNumber.trim().toUpperCase() : '',
+      drivingLicenseNumber: drivingLicenseNumber ? drivingLicenseNumber.trim().toUpperCase() : '',
       drivingLicenseDocument: drivingLicenseDocument || '',
       aadhaarNumber: aadhaarNumber ? aadhaarNumber.trim() : '',
       aadhaarDocument: aadhaarDocument || '',
       rcDocument: rcDocument || '',
       profilePhoto: profilePhoto || '',
+      employmentType: 'Vendor Salaried Employee',
       city: req.vendor.cityTown || 'Lucknow',
       state: req.vendor.state || 'Uttar Pradesh',
-      status: 'Approved', // Vendor's own drivers are ready for immediate dispatch
+      status: 'Approved', // Vendor's own employee drivers are ready for immediate dispatch
       isOnline: true,
     });
 
@@ -184,13 +185,13 @@ router.put('/:id', protectVendor, async (req, res) => {
       }
     }
     if (vehicleType) driver.vehicleType = vehicleType;
-    if (vehicleNumber) driver.vehicleNumber = vehicleNumber.trim().toUpperCase();
-    if (drivingLicenseNumber !== undefined) driver.drivingLicenseNumber = drivingLicenseNumber.trim().toUpperCase();
-    if (drivingLicenseDocument) driver.drivingLicenseDocument = drivingLicenseDocument;
-    if (aadhaarNumber !== undefined) driver.aadhaarNumber = aadhaarNumber.trim();
-    if (aadhaarDocument) driver.aadhaarDocument = aadhaarDocument;
-    if (rcDocument) driver.rcDocument = rcDocument;
-    if (profilePhoto) driver.profilePhoto = profilePhoto;
+    if (vehicleNumber !== undefined) driver.vehicleNumber = vehicleNumber ? vehicleNumber.trim().toUpperCase() : '';
+    if (drivingLicenseNumber !== undefined) driver.drivingLicenseNumber = drivingLicenseNumber ? drivingLicenseNumber.trim().toUpperCase() : '';
+    if (drivingLicenseDocument !== undefined) driver.drivingLicenseDocument = drivingLicenseDocument || '';
+    if (aadhaarNumber !== undefined) driver.aadhaarNumber = aadhaarNumber ? aadhaarNumber.trim() : '';
+    if (aadhaarDocument !== undefined) driver.aadhaarDocument = aadhaarDocument || '';
+    if (rcDocument !== undefined) driver.rcDocument = rcDocument || '';
+    if (profilePhoto !== undefined) driver.profilePhoto = profilePhoto || '';
 
     await driver.save();
 

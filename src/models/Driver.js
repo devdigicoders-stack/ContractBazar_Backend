@@ -15,17 +15,17 @@ const driverSchema = new mongoose.Schema(
     },
     vehicleType: {
       type: String,
-      default: 'Tractor-Trolley',
+      default: 'Three-Wheeler / Thela',
     },
     vehicleNumber: {
       type: String,
-      required: true,
       trim: true,
+      default: '',
     },
     drivingLicenseNumber: {
       type: String,
-      required: true,
       trim: true,
+      default: '',
     },
     drivingLicenseDocument: {
       type: String,
@@ -34,6 +34,7 @@ const driverSchema = new mongoose.Schema(
     aadhaarNumber: {
       type: String,
       trim: true,
+      default: '',
     },
     aadhaarDocument: {
       type: String,
@@ -46,6 +47,10 @@ const driverSchema = new mongoose.Schema(
     profilePhoto: {
       type: String,
       default: '',
+    },
+    employmentType: {
+      type: String,
+      default: 'Vendor Salaried Employee',
     },
     vendorId: {
       type: mongoose.Schema.Types.ObjectId,

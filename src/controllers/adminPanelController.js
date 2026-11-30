@@ -725,10 +725,10 @@ const createDriver = async (req, res) => {
       isOnline,
     } = req.body;
 
-    if (!name || !phone || !vehicleNumber || !drivingLicenseNumber) {
+    if (!name || !phone) {
       return res.status(400).json({
         success: false,
-        message: 'Driver name, phone, vehicle number, and driving license are required',
+        message: 'Driver name and 10-digit mobile number are required',
       });
     }
 
@@ -743,10 +743,11 @@ const createDriver = async (req, res) => {
     const newDriver = await Driver.create({
       name,
       phone,
-      vehicleType: vehicleType || 'Tractor-Trolley',
-      vehicleNumber,
-      drivingLicenseNumber,
+      vehicleType: vehicleType || 'Three-Wheeler / Thela',
+      vehicleNumber: vehicleNumber ? vehicleNumber.trim().toUpperCase() : '',
+      drivingLicenseNumber: drivingLicenseNumber ? drivingLicenseNumber.trim().toUpperCase() : '',
       aadhaarNumber: aadhaarNumber || '',
+      employmentType: 'Vendor Salaried Employee',
       city: city || 'Lucknow',
       state: state || 'Uttar Pradesh',
       status: status || 'Approved',

@@ -26,17 +26,53 @@ router.get('/', protectVendor, async (req, res) => {
   try {
     const { status } = req.query;
     const filter = {
-      $or: [
-        { vendorId: req.vendor._id },
-        { vendor: req.vendor.businessName },
+      $and: [
+        {
+          $or: [
+            { vendorId: req.vendor._id },
+            { vendor: req.vendor.businessName },
+          ],
+        },
       ],
     };
 
     if (status && status !== 'All') {
-      filter.$or = [
-        { status: status },
-        { internalStatus: status },
-      ];
+      if (status === 'New Order' || status === 'Pending') {
+        filter.$and.push({
+          $or: [
+            { status: { $in: ['Order Placed', 'Pending', 'Incoming', 'New Order'] } },
+            { internalStatus: { $in: ['Order Placed', 'New Order Received', 'Pending'] } },
+          ],
+        });
+      } else if (status === 'Processing') {
+        filter.$and.push({
+          $or: [
+            { status: { $in: ['Processing', 'Confirmed', 'Order Confirmed', 'Packed', 'Ready for Pickup', 'Dispatched', 'In Transit'] } },
+            { internalStatus: { $in: ['Processing', 'Order Accepted', 'Packed', 'Ready for Pickup', 'Order Assigned', 'Handed Over to Delivery Boy'] } },
+          ],
+        });
+      } else if (status === 'Delivered') {
+        filter.$and.push({
+          $or: [
+            { status: 'Delivered' },
+            { internalStatus: 'Delivered' },
+          ],
+        });
+      } else if (status === 'Cancelled') {
+        filter.$and.push({
+          $or: [
+            { status: { $in: ['Cancelled', 'Rejected'] } },
+            { internalStatus: { $in: ['Cancelled', 'Order Rejected'] } },
+          ],
+        });
+      } else {
+        filter.$and.push({
+          $or: [
+            { status: status },
+            { internalStatus: status },
+          ],
+        });
+      }
     }
 
     const orders = await Order.find(filter).sort({ createdAt: -1 });
