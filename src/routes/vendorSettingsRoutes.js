@@ -26,6 +26,63 @@ router.get('/profile', protectVendor, async (req, res) => {
   }
 });
 
+// @route   PUT /api/vendor/settings/profile
+// @desc    Update complete logged-in vendor profile details
+// @access  Protected (Vendor)
+router.put('/profile', protectVendor, async (req, res) => {
+  try {
+    const vendor = await Vendor.findById(req.vendor._id);
+    if (!vendor) {
+      return res.status(404).json({ success: false, message: 'Vendor not found' });
+    }
+
+    const {
+      ownerFullName,
+      alternateMobile,
+      emailAddress,
+      businessName,
+      businessType,
+      businessDescription,
+      businessCategories,
+      fullShopAddress,
+      areaLocality,
+      cityTown,
+      district,
+      state,
+      pincode,
+      gstNumber,
+      profilePhoto,
+    } = req.body;
+
+    if (ownerFullName) vendor.ownerFullName = ownerFullName;
+    if (alternateMobile !== undefined) vendor.alternateMobile = alternateMobile;
+    if (emailAddress !== undefined) vendor.emailAddress = emailAddress;
+    if (businessName) vendor.businessName = businessName;
+    if (businessType) vendor.businessType = businessType;
+    if (businessDescription !== undefined) vendor.businessDescription = businessDescription;
+    if (Array.isArray(businessCategories)) vendor.businessCategories = businessCategories;
+    if (fullShopAddress) vendor.fullShopAddress = fullShopAddress;
+    if (areaLocality !== undefined) vendor.areaLocality = areaLocality;
+    if (cityTown !== undefined) vendor.cityTown = cityTown;
+    if (district !== undefined) vendor.district = district;
+    if (state !== undefined) vendor.state = state;
+    if (pincode !== undefined) vendor.pincode = pincode;
+    if (gstNumber !== undefined) vendor.gstNumber = gstNumber;
+    if (profilePhoto !== undefined) vendor.profilePhoto = profilePhoto;
+
+    await vendor.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Vendor profile updated successfully!',
+      vendor,
+    });
+  } catch (error) {
+    console.error('[Update Vendor Profile Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @route   PUT /api/vendor/settings/delivery-policy
 // @desc    Update Vendor Free Delivery Radius and Per-KM Charge
 // @access  Protected (Vendor)
