@@ -130,6 +130,11 @@ router.post('/place', protectCustomer, async (req, res) => {
       calculatedCommission = Math.round(commissionRate);
     }
 
+    const parsedTotal = Number(totalAmount) || 0;
+    const isOnline = paymentMode === 'Online';
+    const parsedAdvance = isOnline ? parsedTotal : (Number(req.body.advancePaid) || 0);
+    const parsedBalance = Math.max(0, parsedTotal - parsedAdvance);
+
     const newOrder = await Order.create({
       orderId,
       customer: req.customer.fullName || 'Valued Customer',
@@ -139,13 +144,15 @@ router.post('/place', protectCustomer, async (req, res) => {
       vendorId: verifiedVendorId,
       category: category || '',
       items,
-      totalAmount: Number(totalAmount),
+      totalAmount: parsedTotal,
       deliveryCharge: Number(deliveryCharge) || 0,
+      advancePaid: parsedAdvance,
+      balanceAmount: parsedBalance,
       adminCommission: calculatedCommission,
       paymentMode: paymentMode || 'COD',
       paymentId: paymentId || '',
       razorpayOrderId: razorpayOrderId || '',
-      paymentStatus: paymentMode === 'Online' ? 'Completed' : 'Pending',
+      paymentStatus: isOnline ? 'Completed' : (parsedAdvance > 0 ? 'Partially Paid' : 'Pending'),
       status: 'Order Placed',
       internalStatus: 'New Order Received',
       timeline: [

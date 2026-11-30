@@ -528,7 +528,10 @@ router.put('/:id/complete', protectVendor, async (req, res) => {
     order.status = 'Delivered';
     order.internalStatus = 'Delivered';
     order.deliveredAt = new Date();
-    addTimelineEntry(order, 'Delivered', 'Delivered', 'Order delivered successfully.');
+    order.paymentCollectedByDriver = true;
+    order.paymentStatus = 'Completed';
+    order.balanceAmount = 0;
+    addTimelineEntry(order, 'Delivered', 'Delivered', 'Order delivered successfully with OTP verification.');
     await order.save();
 
     return res.status(200).json({
