@@ -142,13 +142,19 @@ router.get('/orders/assigned', async (req, res) => {
     const { phone, vehicleNumber } = req.query;
 
     const filter = {
-      status: { $in: ['Dispatched', 'Out for Delivery', 'Confirmed', 'Delivered'] },
+      status: { $nin: ['Cancelled', 'Order Placed', 'Pending', 'Incoming'] },
     };
 
     if (phone || vehicleNumber) {
       filter.$or = [];
-      if (phone) filter.$or.push({ driverPhone: phone });
-      if (vehicleNumber) filter.$or.push({ vehicleNumber: vehicleNumber });
+      if (phone) {
+        const clean = phone.toString().trim().slice(-10);
+        filter.$or.push({ driverPhone: phone.toString().trim() });
+        if (clean) filter.$or.push({ driverPhone: new RegExp(`${clean}$`) });
+      }
+      if (vehicleNumber) {
+        filter.$or.push({ vehicleNumber: vehicleNumber.toString().trim() });
+      }
     }
 
     const orders = await Order.find(filter).sort({ createdAt: -1 });
@@ -183,6 +189,13 @@ router.put('/orders/:id/status', async (req, res) => {
 
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({ success: false, message: 'Cancelled order deliver nahi kiya ja sakta.' });
+    }
+    if (order.status === 'Delivered') {
+      return res.status(400).json({ success: false, message: 'Order pehle hi deliver ho chuka hai.' });
     }
 
     const targetInternal = internalStatus || status;
@@ -329,6 +342,13 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
 
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({ success: false, message: 'Cancelled order deliver nahi kiya ja sakta.' });
+    }
+    if (order.status === 'Delivered') {
+      return res.status(400).json({ success: false, message: 'Order pehle hi deliver ho chuka hai.' });
     }
 
     // Verify OTP strictly against the Customer's order OTP (Flipkart style verification)
@@ -483,6 +503,9 @@ router.post('/orders/:id/resend-otp', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({ success: false, message: 'Cancelled order ke liye OTP nahi bheja ja sakta.' });
+    }
     if (order.status === 'Delivered') {
       return res.status(400).json({
         success: false,

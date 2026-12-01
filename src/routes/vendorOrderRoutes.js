@@ -3,6 +3,7 @@ const router = express.Router();
 const Order = require('../models/Order');
 const Driver = require('../models/Driver');
 const Customer = require('../models/Customer');
+const Product = require('../models/Product');
 const { protectVendor } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
 
@@ -183,6 +184,13 @@ router.put('/:id/accept', protectVendor, async (req, res) => {
       });
     }
 
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
+      });
+    }
+
     order.status = 'Order Confirmed';
     order.internalStatus = 'Order Accepted';
     addTimelineEntry(order, 'Order Confirmed', 'Order Confirmed', 'Vendor has accepted your order.');
@@ -246,12 +254,32 @@ router.put('/:id/reject', protectVendor, async (req, res) => {
       });
     }
 
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
+      });
+    }
+
     order.status = 'Cancelled';
     order.internalStatus = 'Order Rejected';
     order.rejectionReason = rejectionReason || 'Product unavailable or out of delivery area';
     order.cancelledBy = 'Vendor';
     addTimelineEntry(order, 'Cancelled', 'Order Rejected', order.rejectionReason);
     await order.save();
+
+    if (Array.isArray(order.cartItems) && order.cartItems.length > 0) {
+      for (const ci of order.cartItems) {
+        if (ci.productId && ci.quantity > 0) {
+          try {
+            await Product.findByIdAndUpdate(ci.productId, {
+              $inc: { availableStock: Number(ci.quantity) },
+              $set: { inStock: true },
+            });
+          } catch (_) {}
+        }
+      }
+    }
 
     // Notify Customer about Order Rejection
     try {
@@ -308,6 +336,13 @@ router.put('/:id/status', protectVendor, async (req, res) => {
       return res.status(404).json({
         success: false,
         message: 'Order not found for your shop',
+      });
+    }
+
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
       });
     }
 
@@ -385,10 +420,20 @@ router.put('/:id/assign-driver', protectVendor, async (req, res) => {
       });
     }
 
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
+      });
+    }
+
     order.driver = driverName || 'Assigned Driver';
     order.driverPhone = driverPhone || '';
     order.vehicleNumber = vehicleNumber || '';
     order.internalStatus = 'Order Assigned';
+    if (order.status === 'Order Placed' || order.status === 'Pending' || order.status === 'Incoming') {
+      order.status = 'Order Confirmed';
+    }
     addTimelineEntry(
       order,
       order.status,
@@ -477,6 +522,13 @@ router.put('/:id/dispatch', protectVendor, async (req, res) => {
       });
     }
 
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
+      });
+    }
+
     order.status = 'In Transit';
     order.internalStatus = 'Handed Over to Delivery Boy';
     if (driver) order.driver = driver;
@@ -515,6 +567,13 @@ router.put('/:id/complete', protectVendor, async (req, res) => {
       return res.status(404).json({
         success: false,
         message: 'Order not found for your shop',
+      });
+    }
+
+    if (order.status === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot complete a cancelled order',
       });
     }
 

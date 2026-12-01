@@ -1,10 +1,12 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Razorpay = require('razorpay');
 const Order = require('../models/Order');
 const Customer = require('../models/Customer');
 const Vendor = require('../models/Vendor');
+const Product = require('../models/Product');
 const Category = require('../models/Category');
 const SystemSettings = require('../models/SystemSettings');
 const BulkQuoteRequest = require('../models/BulkQuoteRequest');
@@ -52,6 +54,30 @@ router.post('/create-razorpay-order', protectCustomer, async (req, res) => {
   }
 });
 
+// @route   POST /api/customer/orders/verify-razorpay-payment
+// @desc    Verify Razorpay HMAC-SHA256 payment signature
+// @access  Protected (Customer)
+router.post('/verify-razorpay-payment', protectCustomer, async (req, res) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, message: 'Incomplete Razorpay verification fields' });
+    }
+    const secret = process.env.RAZORPAY_KEY_SECRET || 'SMtig3JkAqFP7nIMpODyyuAL';
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    if (expected !== razorpay_signature) {
+      return res.status(400).json({ success: false, message: 'Invalid payment signature' });
+    }
+    return res.status(200).json({ success: true, verified: true, message: 'Payment verified successfully' });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @route   POST /api/customer/orders/place
 // @desc    Place a new construction material order (Flipkart style checkout)
 // @access  Protected (Customer)
@@ -62,6 +88,7 @@ router.post('/place', protectCustomer, async (req, res) => {
       vendorName,
       category,
       items,
+      cartItems,
       totalAmount,
       deliveryCharge,
       paymentMode,
@@ -71,6 +98,7 @@ router.post('/place', protectCustomer, async (req, res) => {
       orderNotes,
       paymentId,
       razorpayOrderId,
+      razorpaySignature,
     } = req.body;
 
     if (!vendorName || !items || !totalAmount || !siteAddress) {
@@ -78,6 +106,21 @@ router.post('/place', protectCustomer, async (req, res) => {
         success: false,
         message: 'Missing required order fields (vendor, items, totalAmount, siteAddress)',
       });
+    }
+
+    // Verify Razorpay signature if Online payment includes signature
+    if (paymentMode === 'Online' && razorpayOrderId && paymentId && razorpaySignature) {
+      const secret = process.env.RAZORPAY_KEY_SECRET || 'SMtig3JkAqFP7nIMpODyyuAL';
+      const expected = crypto
+        .createHmac('sha256', secret)
+        .update(`${razorpayOrderId}|${paymentId}`)
+        .digest('hex');
+      if (expected !== razorpaySignature) {
+        return res.status(400).json({
+          success: false,
+          message: 'Payment signature verification failed. Please contact support if amount was debited.',
+        });
+      }
     }
 
     // Generate unique Flipkart style Order ID (e.g. OD89240182)
@@ -88,9 +131,37 @@ router.post('/place', protectCustomer, async (req, res) => {
 
     // Verify vendor details if vendorId provided
     let verifiedVendorId = vendorId;
-    if (!verifiedVendorId) {
+    if (!verifiedVendorId || !mongoose.Types.ObjectId.isValid(verifiedVendorId)) {
       const v = await Vendor.findOne({ businessName: vendorName });
-      if (v) verifiedVendorId = v._id;
+      verifiedVendorId = v ? v._id : null;
+    }
+
+    // Sanitize & persist structured cartItems + deduct product stock safely
+    const cleanCartItems = [];
+    if (Array.isArray(cartItems)) {
+      for (const ci of cartItems) {
+        const qty = Number(ci.quantity) || 1;
+        const pid = ci.productId && mongoose.Types.ObjectId.isValid(ci.productId) ? ci.productId : null;
+        cleanCartItems.push({
+          productId: pid,
+          name: ci.name || '',
+          categoryName: ci.categoryName || '',
+          unit: ci.unit || '',
+          price: Number(ci.price) || 0,
+          quantity: qty,
+        });
+        if (pid && qty > 0) {
+          try {
+            const prod = await Product.findById(pid);
+            if (prod && prod.availableStock != null) {
+              const nextStock = Math.max(0, Number(prod.availableStock) - qty);
+              prod.availableStock = nextStock;
+              if (nextStock <= 0) prod.inStock = false;
+              await prod.save();
+            }
+          } catch (_) {}
+        }
+      }
     }
 
     // Dynamic Commission Calculation:
@@ -98,20 +169,20 @@ router.post('/place', protectCustomer, async (req, res) => {
     // 2. Otherwise check Global SystemSettings default commission rate
     // 3. Fallback to 5% default
     let calculatedCommission = 0;
-    const materialCost = Number(totalAmount) - (Number(deliveryCharge) || 0); // Commission is charged on material cost
+    const materialCost = Number(totalAmount) - (Number(deliveryCharge) || 0);
     const baseAmountForCommission = materialCost > 0 ? materialCost : Number(totalAmount);
 
-    let commissionRate = 5; // default 5%
+    let commissionRate = 5;
     let isPercentage = true;
 
     try {
       if (category) {
-        const cat = await Category.findOne({
-          $or: [
-            { _id: category },
-            { name: new RegExp(`^${category}$`, 'i') },
-          ],
-        });
+        const safeCat = String(category).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const catConditions = [{ name: new RegExp(`^${safeCat}$`, 'i') }];
+        if (mongoose.Types.ObjectId.isValid(category)) {
+          catConditions.unshift({ _id: category });
+        }
+        const cat = await Category.findOne({ $or: catConditions });
         if (cat && cat.commissionRate != null) {
           commissionRate = Number(cat.commissionRate);
           isPercentage = cat.commissionType !== 'fixed';
@@ -147,6 +218,7 @@ router.post('/place', protectCustomer, async (req, res) => {
       vendorId: verifiedVendorId,
       category: category || '',
       items,
+      cartItems: cleanCartItems,
       totalAmount: parsedTotal,
       deliveryCharge: Number(deliveryCharge) || 0,
       advancePaid: parsedAdvance,
@@ -155,6 +227,7 @@ router.post('/place', protectCustomer, async (req, res) => {
       paymentMode: paymentMode || 'COD',
       paymentId: paymentId || '',
       razorpayOrderId: razorpayOrderId || '',
+      razorpaySignature: razorpaySignature || '',
       paymentStatus: isOnline ? 'Completed' : (parsedAdvance > 0 ? 'Partially Paid' : 'Pending'),
       status: 'Order Placed',
       internalStatus: 'New Order Received',
@@ -520,26 +593,17 @@ router.post('/:id/cancel', protectCustomer, async (req, res) => {
     const { id } = req.params;
     const { reason } = req.body;
 
-    const order = await Order.findOne({
-      $or: [{ _id: id }, { orderId: id }],
-      $or: [{ customerId: req.customer._id }, { customerPhone: req.customer.mobileNumber }],
-    });
+    const order = await findCustomerOrderByIdOrOrderId(id, req.customer);
 
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    // Cancellation Policy Rules specified by user:
-    // Order Placed -> Allowed
-    // Order Confirmed -> Allowed
-    // Processing -> Allowed
-    // Packed -> Allowed
-    // Shipped / Ready for Pickup -> Allowed / Policy dependent
-    // In Transit -> Not allowed
-    // Reached Nearest Hub / Site -> Not allowed
-    // Out for Delivery -> Not allowed
-    // Delivered -> Not allowed
     const nonCancellableStatuses = [
+      'Picked Up',
+      'Order Picked Up',
+      'Dispatched',
+      'Handed Over to Delivery Boy',
       'In Transit',
       'Reached Nearest Hub',
       'Reached Customer Location',
@@ -569,6 +633,20 @@ router.post('/:id/cancel', protectCustomer, async (req, res) => {
     });
 
     await order.save();
+
+    // Restore product stock if structured cartItems were saved
+    if (Array.isArray(order.cartItems) && order.cartItems.length > 0) {
+      for (const ci of order.cartItems) {
+        if (ci.productId && ci.quantity > 0) {
+          try {
+            await Product.findByIdAndUpdate(ci.productId, {
+              $inc: { availableStock: Number(ci.quantity) },
+              $set: { inStock: true },
+            });
+          } catch (_) {}
+        }
+      }
+    }
 
     // Notify Vendor about cancellation
     try {
@@ -626,23 +704,19 @@ router.post('/:id/cancel', protectCustomer, async (req, res) => {
 router.get('/:id/track', protectCustomer, async (req, res) => {
   try {
     const { id } = req.params;
-    const order = await Order.findOne({
-      $or: [{ _id: id }, { orderId: id }],
-      $or: [{ customerId: req.customer._id }, { customerPhone: req.customer.mobileNumber }],
-    });
+    const order = await findCustomerOrderByIdOrOrderId(id, req.customer);
 
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    // 7 Customer Milestones specified by user:
-    // 1. Order Placed
-    // 2. Order Confirmed
-    // 3. Packed
-    // 4. Picked Up
-    // 5. In Transit
-    // 6. Out for Delivery
-    // 7. Delivered
+    let vendorPhone = '';
+    try {
+      if (order.vendorId) {
+        const vDoc = await Vendor.findById(order.vendorId).select('mobileNumber');
+        if (vDoc) vendorPhone = vDoc.mobileNumber || '';
+      }
+    } catch (_) {}
 
     const statusOrder = [
       'Order Placed',
@@ -654,18 +728,37 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
       'Delivered',
     ];
 
-    // Determine current index based on order.status and internalStatus
     let currentKey = order.status;
     if (order.status === 'Pending') currentKey = 'Order Placed';
-    if (order.status === 'Confirmed' || order.status === 'Processing') currentKey = 'Order Confirmed';
-    if (order.internalStatus === 'Packed' || order.internalStatus === 'Ready for Pickup') currentKey = 'Packed';
-    if (order.internalStatus === 'Order Picked Up') currentKey = 'Picked Up';
-    if (order.status === 'Dispatched') currentKey = 'In Transit';
+    if (order.status === 'Confirmed' || order.status === 'Processing' || order.internalStatus === 'Order Accepted') {
+      currentKey = 'Order Confirmed';
+    }
+    if (
+      order.status === 'Packed' ||
+      order.internalStatus === 'Packed' ||
+      order.internalStatus === 'Ready for Pickup' ||
+      order.internalStatus === 'Order Assigned' ||
+      order.internalStatus === 'Accepted' ||
+      order.internalStatus === 'Reached Vendor Location'
+    ) {
+      currentKey = 'Packed';
+    }
+    if (order.status === 'Picked Up' || order.internalStatus === 'Order Picked Up') {
+      currentKey = 'Picked Up';
+    }
+    if (order.status === 'Dispatched' || order.status === 'In Transit' || order.internalStatus === 'Handed Over to Delivery Boy') {
+      currentKey = 'In Transit';
+    }
+    if (order.status === 'Out for Delivery' || order.internalStatus === 'Reached Customer Location') {
+      currentKey = 'Out for Delivery';
+    }
+    if (order.status === 'Delivered') {
+      currentKey = 'Delivered';
+    }
 
-    let currentIndex = statusOrder.indexOf(currentKey);
-    if (currentIndex === -1) {
-      if (order.status === 'Delivered') currentIndex = 6;
-      else currentIndex = 0;
+    let currentIndex = order.status === 'Cancelled' ? -1 : statusOrder.indexOf(currentKey);
+    if (currentIndex === -1 && order.status !== 'Cancelled') {
+      currentIndex = 0;
     }
 
     const steps = [
@@ -686,7 +779,7 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
       {
         step: 3,
         title: 'Packed',
-        subtitle: 'Your product is packed and ready.',
+        subtitle: 'Your product is packed & ready for pickup.',
         completed: currentIndex >= 2,
         current: currentIndex === 2,
       },
@@ -700,14 +793,14 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
       {
         step: 5,
         title: 'In Transit',
-        subtitle: 'Your order is on its way.',
+        subtitle: 'Your order is on its way to site.',
         completed: currentIndex >= 4,
         current: currentIndex === 4,
       },
       {
         step: 6,
         title: 'Out for Delivery',
-        subtitle: 'Your order is on the way to your doorstep.',
+        subtitle: 'Driver is near your construction site.',
         completed: currentIndex >= 5,
         current: currentIndex === 5,
       },
@@ -720,9 +813,21 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
       },
     ];
 
-    const canCancel = !['In Transit', 'Reached Customer Location', 'Out for Delivery', 'Delivered', 'Cancelled'].includes(
-      order.status
-    );
+    const nonCancellableStatuses = [
+      'Picked Up',
+      'Order Picked Up',
+      'Dispatched',
+      'Handed Over to Delivery Boy',
+      'In Transit',
+      'Reached Nearest Hub',
+      'Reached Customer Location',
+      'Out for Delivery',
+      'Delivered',
+      'Cancelled',
+    ];
+    const canCancel =
+      !nonCancellableStatuses.includes(order.status) &&
+      !nonCancellableStatuses.includes(order.internalStatus);
 
     return res.status(200).json({
       success: true,
@@ -731,6 +836,11 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
       internalStatus: order.internalStatus,
       deliveryOtp: order.deliveryOtp,
       canCancel,
+      cancellationReason: order.cancellationReason || order.rejectionReason || '',
+      proofOfDeliveryImage: order.proofOfDeliveryImage || '',
+      customerRating: order.customerRating,
+      customerReview: order.customerReview || '',
+      vendorPhone,
       steps,
       timeline: order.timeline || [],
       driver: {
@@ -738,6 +848,54 @@ router.get('/:id/track', protectCustomer, async (req, res) => {
         phone: order.driverPhone,
         vehicleNumber: order.vehicleNumber,
       },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   POST /api/customer/orders/:id/review
+// @desc    Customer rates & reviews a delivered order (updates real Vendor rating)
+// @access  Protected (Customer)
+router.post('/:id/review', protectCustomer, async (req, res) => {
+  try {
+    const { rating, review } = req.body;
+    const numRating = Number(rating);
+    if (!numRating || numRating < 1 || numRating > 5) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid rating between 1 and 5' });
+    }
+
+    const order = await findCustomerOrderByIdOrOrderId(req.params.id, req.customer);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    if (order.status !== 'Delivered') {
+      return res.status(400).json({ success: false, message: 'Only delivered orders can be reviewed' });
+    }
+
+    order.customerRating = numRating;
+    order.customerReview = review ? String(review).trim() : '';
+    order.reviewedAt = new Date();
+    await order.save();
+
+    // Recalculate vendor aggregate rating dynamically
+    if (order.vendorId) {
+      const agg = await Order.aggregate([
+        { $match: { vendorId: order.vendorId, customerRating: { $gte: 1 } } },
+        { $group: { _id: '$vendorId', avgRating: { $avg: '$customerRating' }, total: { $sum: 1 } } },
+      ]);
+      if (agg.length > 0) {
+        await Vendor.findByIdAndUpdate(order.vendorId, {
+          rating: Math.round(agg[0].avgRating * 10) / 10,
+          totalReviews: agg[0].total,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Thank you for rating your order!',
+      order,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

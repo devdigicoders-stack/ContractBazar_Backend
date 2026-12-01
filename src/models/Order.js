@@ -146,6 +146,31 @@ const orderSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    razorpaySignature: {
+      type: String,
+      default: '',
+    },
+    cartItems: [
+      {
+        productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+        name: { type: String, default: '' },
+        categoryName: { type: String, default: '' },
+        unit: { type: String, default: '' },
+        price: { type: Number, default: 0 },
+        quantity: { type: Number, default: 1 },
+      },
+    ],
+    customerRating: {
+      type: Number,
+      default: null,
+    },
+    customerReview: {
+      type: String,
+      default: '',
+    },
+    reviewedAt: {
+      type: Date,
+    },
   },
   {
     timestamps: true,
