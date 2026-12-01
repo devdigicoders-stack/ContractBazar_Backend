@@ -3,8 +3,67 @@ const router = express.Router();
 const Category = require('../models/Category');
 const Vendor = require('../models/Vendor');
 const Product = require('../models/Product');
+const Order = require('../models/Order');
 const BulkOffer = require('../models/BulkOffer');
 const SystemSettings = require('../models/SystemSettings');
+
+// Parse "lat, lng" string or Google Maps URL into numeric { lat, lng }
+function parseCoords(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const match = raw.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const lat = parseFloat(match[1]);
+  const lng = parseFloat(match[2]);
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+// Haversine formula to calculate distance in km
+function calculateDistanceKm(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
+function estimateDeliveryLabel(distanceKm) {
+  if (distanceKm == null) return 'Tractor / Truck Delivery';
+  if (distanceKm <= 5) return '2-4 Hours • Tractor / Truck';
+  if (distanceKm <= 15) return 'Same Day • Tractor / Truck';
+  return 'Within 24 Hours • Heavy Truck';
+}
+
+function formatSanitizedProduct(p) {
+  const isAvailable = (p.availableStock == null || p.availableStock > 0) && p.inStock !== false;
+  return {
+    _id: p._id,
+    id: p._id,
+    vendorId: p.vendorId,
+    vendorName: p.vendorName,
+    name: p.name,
+    categoryName: p.categoryName,
+    brandName: p.brandName || '',
+    qualityGrade: p.qualityGrade || '',
+    unit: p.unit,
+    price: p.price,
+    discountPrice: p.discountPrice,
+    minOrderQuantity: p.minOrderQuantity || 1,
+    maxOrderQuantity: p.maxOrderQuantity || null,
+    inStock: isAvailable,
+    isOutOfStock: !isAvailable,
+    image: p.image || (Array.isArray(p.images) && p.images.length > 0 ? p.images[0] : ''),
+    images: Array.isArray(p.images) ? p.images : [],
+    description: p.description || '',
+    dimensions: p.dimensions || '',
+    weight: p.weight || '',
+  };
+}
 
 // @route   GET /api/customer/catalog/categories
 // @desc    Get all active construction categories configured by Admin
@@ -53,7 +112,20 @@ router.get('/vendors', async (req, res) => {
       .select('-password -aadhaarFrontImg -aadhaarBackImg -panCardImg -shopProofDoc')
       .sort({ createdAt: -1 });
 
-    // For each vendor, attach their active products
+    const customerCoords =
+      lat !== undefined && lng !== undefined && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lng))
+        ? { lat: Number(lat), lng: Number(lng) }
+        : null;
+
+    // Fetch delivered order counts per vendor dynamically
+    const vendorIds = vendors.map((v) => v._id);
+    const deliveredCountsAgg = await Order.aggregate([
+      { $match: { vendorId: { $in: vendorIds }, status: 'Delivered' } },
+      { $group: { _id: '$vendorId', count: { $sum: 1 } } },
+    ]);
+    const deliveredMap = new Map(deliveredCountsAgg.map((d) => [d._id.toString(), d.count]));
+
+    // For each vendor, attach their active products & dynamic distance
     const vendorListWithProducts = await Promise.all(
       vendors.map(async (v) => {
         const productFilter = {
@@ -65,6 +137,11 @@ router.get('/vendors', async (req, res) => {
         }
 
         const products = await Product.find(productFilter).sort({ inStock: -1, price: 1 });
+        const vendorCoords = parseCoords(v.mapLocation);
+        const distanceKm =
+          customerCoords && vendorCoords
+            ? calculateDistanceKm(customerCoords.lat, customerCoords.lng, vendorCoords.lat, vendorCoords.lng)
+            : null;
 
         return {
           id: v._id,
@@ -78,31 +155,30 @@ router.get('/vendors', async (req, res) => {
           state: v.state,
           pincode: v.pincode,
           mapLocation: v.mapLocation || '',
-          freeDeliveryKm: v.freeDeliveryKm || 5.0,
-          perKmCharge: v.perKmCharge || 15.0,
+          distanceKm,
+          estimatedDeliveryTime: estimateDeliveryLabel(distanceKm),
+          rating: Number(v.rating) || 0,
+          totalReviews: Number(v.totalReviews) || 0,
+          deliveredOrdersCount: deliveredMap.get(v._id.toString()) || 0,
+          businessPhotos: Array.isArray(v.businessPhotos) ? v.businessPhotos : [],
+          freeDeliveryKm: v.freeDeliveryKm != null ? Number(v.freeDeliveryKm) : 5.0,
+          perKmCharge: v.perKmCharge != null ? Number(v.perKmCharge) : 15.0,
           isStoreOnline: v.isStoreOnline,
           categories: v.businessCategories,
           productsCount: products.length,
-          products: products.map((p) => {
-            const isAvailable = (p.availableStock == null || p.availableStock > 0) && p.inStock !== false;
-            return {
-              id: p._id,
-              name: p.name,
-              categoryName: p.categoryName,
-              brandName: p.brandName,
-              unit: p.unit,
-              price: p.price,
-              discountPrice: p.discountPrice,
-              inStock: isAvailable,
-              isOutOfStock: !isAvailable,
-              image: p.image,
-              images: p.images,
-              description: p.description,
-            };
-          }),
+          products: products.map(formatSanitizedProduct),
         };
       })
     );
+
+    if (customerCoords) {
+      vendorListWithProducts.sort((a, b) => {
+        if (a.distanceKm == null && b.distanceKm == null) return 0;
+        if (a.distanceKm == null) return 1;
+        if (b.distanceKm == null) return -1;
+        return a.distanceKm - b.distanceKm;
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -120,6 +196,7 @@ router.get('/vendors', async (req, res) => {
 // @access  Public
 router.get('/vendors/:id', async (req, res) => {
   try {
+    const { lat, lng } = req.query;
     const vendor = await Vendor.findById(req.params.id)
       .select('-password -aadhaarFrontImg -aadhaarBackImg -panCardImg -shopProofDoc');
 
@@ -127,37 +204,22 @@ router.get('/vendors/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
 
-    const products = await Product.find({
-      vendorId: vendor._id,
-      isActive: true,
-    }).sort({ inStock: -1, price: 1 });
+    const [products, deliveredOrdersCount] = await Promise.all([
+      Product.find({ vendorId: vendor._id, isActive: true }).sort({ inStock: -1, price: 1 }),
+      Order.countDocuments({ vendorId: vendor._id, status: 'Delivered' }),
+    ]);
 
-    // Transform products: Never reveal exact raw availableStock, mark inStock: false if availableStock <= 0
-    const sanitizedProducts = products.map((p) => {
-      const isAvailable = (p.availableStock == null || p.availableStock > 0) && p.inStock !== false;
-      return {
-        _id: p._id,
-        id: p._id,
-        vendorId: p.vendorId,
-        vendorName: p.vendorName,
-        name: p.name,
-        categoryName: p.categoryName,
-        brandName: p.brandName,
-        qualityGrade: p.qualityGrade,
-        unit: p.unit,
-        price: p.price,
-        discountPrice: p.discountPrice,
-        minOrderQuantity: p.minOrderQuantity,
-        maxOrderQuantity: p.maxOrderQuantity,
-        inStock: isAvailable,
-        isOutOfStock: !isAvailable,
-        image: p.image,
-        images: p.images,
-        description: p.description,
-        dimensions: p.dimensions,
-        weight: p.weight,
-      };
-    });
+    const customerCoords =
+      lat !== undefined && lng !== undefined && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lng))
+        ? { lat: Number(lat), lng: Number(lng) }
+        : null;
+    const vendorCoords = parseCoords(vendor.mapLocation);
+    const distanceKm =
+      customerCoords && vendorCoords
+        ? calculateDistanceKm(customerCoords.lat, customerCoords.lng, vendorCoords.lat, vendorCoords.lng)
+        : null;
+
+    const sanitizedProducts = products.map(formatSanitizedProduct);
 
     return res.status(200).json({
       success: true,
@@ -172,8 +234,15 @@ router.get('/vendors/:id', async (req, res) => {
         district: vendor.district,
         state: vendor.state,
         pincode: vendor.pincode,
-        freeDeliveryKm: vendor.freeDeliveryKm || 5.0,
-        perKmCharge: vendor.perKmCharge || 15.0,
+        mapLocation: vendor.mapLocation || '',
+        distanceKm,
+        estimatedDeliveryTime: estimateDeliveryLabel(distanceKm),
+        rating: Number(vendor.rating) || 0,
+        totalReviews: Number(vendor.totalReviews) || 0,
+        deliveredOrdersCount,
+        businessPhotos: Array.isArray(vendor.businessPhotos) ? vendor.businessPhotos : [],
+        freeDeliveryKm: vendor.freeDeliveryKm != null ? Number(vendor.freeDeliveryKm) : 5.0,
+        perKmCharge: vendor.perKmCharge != null ? Number(vendor.perKmCharge) : 15.0,
         isStoreOnline: vendor.isStoreOnline,
         categories: vendor.businessCategories,
         products: sanitizedProducts,
@@ -181,6 +250,90 @@ router.get('/vendors/:id', async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/customer/catalog/products
+// @desc    Get live products from approved & online vendors (for Home feed & global search)
+// @access  Public
+router.get('/products', async (req, res) => {
+  try {
+    const { category, search, lat, lng, limit } = req.query;
+    const maxItems = Math.min(Number(limit) || 24, 60);
+
+    const approvedVendors = await Vendor.find({ status: 'Approved', isStoreOnline: true })
+      .select('_id businessName businessType fullShopAddress cityTown mobileNumber mapLocation freeDeliveryKm perKmCharge rating totalReviews');
+
+    const vendorMap = new Map(approvedVendors.map((v) => [v._id.toString(), v]));
+    const vendorIds = approvedVendors.map((v) => v._id);
+
+    const productFilter = {
+      vendorId: { $in: vendorIds },
+      isActive: true,
+    };
+
+    if (category && category !== 'All') {
+      productFilter.categoryName = { $regex: new RegExp(category, 'i') };
+    }
+
+    if (search && typeof search === 'string' && search.trim() !== '') {
+      const rx = new RegExp(search.trim(), 'i');
+      productFilter.$or = [
+        { name: rx },
+        { brandName: rx },
+        { categoryName: rx },
+        { description: rx },
+        { vendorName: rx },
+      ];
+    }
+
+    const customerCoords =
+      lat !== undefined && lng !== undefined && !Number.isNaN(Number(lat)) && !Number.isNaN(Number(lng))
+        ? { lat: Number(lat), lng: Number(lng) }
+        : null;
+
+    const rawProducts = await Product.find(productFilter)
+      .sort({ inStock: -1, createdAt: -1 })
+      .limit(maxItems);
+
+    const items = rawProducts.map((p) => {
+      const v = vendorMap.get(p.vendorId.toString());
+      const vCoords = v ? parseCoords(v.mapLocation) : null;
+      const distanceKm =
+        customerCoords && vCoords
+          ? calculateDistanceKm(customerCoords.lat, customerCoords.lng, vCoords.lat, vCoords.lng)
+          : null;
+
+      return {
+        product: formatSanitizedProduct(p),
+        vendor: v
+          ? {
+              id: v._id,
+              name: v.businessName,
+              vendorType: v.businessType || 'Building Material Store',
+              address: v.fullShopAddress,
+              city: v.cityTown,
+              mobileNumber: v.mobileNumber || '',
+              mapLocation: v.mapLocation || '',
+              distanceKm,
+              estimatedDeliveryTime: estimateDeliveryLabel(distanceKm),
+              rating: Number(v.rating) || 0,
+              totalReviews: Number(v.totalReviews) || 0,
+              freeDeliveryKm: v.freeDeliveryKm != null ? Number(v.freeDeliveryKm) : 5.0,
+              perKmCharge: v.perKmCharge != null ? Number(v.perKmCharge) : 15.0,
+            }
+          : null,
+      };
+    }).filter((row) => row.vendor != null);
+
+    return res.status(200).json({
+      success: true,
+      count: items.length,
+      items,
+    });
+  } catch (error) {
+    console.error('[Get Customer Products Error]:', error);
+    return res.status(500).json({ success: false, message: error.message, items: [] });
   }
 });
 

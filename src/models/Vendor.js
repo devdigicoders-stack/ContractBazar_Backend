@@ -173,6 +173,14 @@ const vendorSchema = new mongoose.Schema(
       of: Number,
       default: {},
     },
+    rating: {
+      type: Number,
+      default: 0,
+    },
+    totalReviews: {
+      type: Number,
+      default: 0,
+    },
     fcmToken: {
       type: String,
       default: '',
