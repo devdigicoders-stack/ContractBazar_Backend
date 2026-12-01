@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const Razorpay = require('razorpay');
 const Order = require('../models/Order');
 const Customer = require('../models/Customer');
@@ -9,6 +10,7 @@ const SystemSettings = require('../models/SystemSettings');
 const BulkQuoteRequest = require('../models/BulkQuoteRequest');
 const { protectCustomer } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
+const { buildInvoiceData, generateInvoicePdfBuffer } = require('../services/invoiceService');
 
 // Initialize Razorpay client with User's credentials
 const razorpay = new Razorpay({
@@ -401,6 +403,112 @@ router.post('/bulk-quotes', protectCustomer, async (req, res) => {
       message: 'Failed to submit bulk quote request',
       error: error.message,
     });
+  }
+});
+
+// Helper to securely find an order owned by the authenticated customer
+async function findCustomerOrderByIdOrOrderId(id, customer) {
+  const idConditions = [{ orderId: id }];
+  if (mongoose.Types.ObjectId.isValid(id)) {
+    idConditions.unshift({ _id: id });
+  }
+  return Order.findOne({
+    $and: [
+      { $or: idConditions },
+      { $or: [{ customerId: customer._id }, { customerPhone: customer.mobileNumber }] },
+    ],
+  });
+}
+
+// @route   GET /api/customer/orders/invoices
+// @desc    Get all dynamic GST Tax Invoices for logged-in customer
+// @access  Protected (Customer)
+router.get('/invoices', protectCustomer, async (req, res) => {
+  try {
+    const customerId = req.customer._id;
+    const cleanPhone = req.customer.mobileNumber;
+
+    const orders = await Order.find({
+      $and: [
+        { $or: [{ customerId }, { customerPhone: cleanPhone }] },
+        { status: { $ne: 'Cancelled' } },
+      ],
+    }).sort({ createdAt: -1 });
+
+    const vendorIds = [...new Set(orders.map((o) => o.vendorId).filter(Boolean).map(String))];
+    const vendorNames = [...new Set(orders.map((o) => o.vendor).filter(Boolean))];
+
+    const [vendors, settings] = await Promise.all([
+      Vendor.find({
+        $or: [
+          ...(vendorIds.length ? [{ _id: { $in: vendorIds } }] : []),
+          ...(vendorNames.length ? [{ businessName: { $in: vendorNames } }] : []),
+        ],
+      }).select('businessName ownerFullName mobileNumber emailAddress fullShopAddress cityTown district state pincode gstNumber businessType'),
+      SystemSettings.findOne(),
+    ]);
+
+    const vendorById = new Map(vendors.map((v) => [v._id.toString(), v]));
+    const vendorByName = new Map(vendors.map((v) => [v.businessName, v]));
+
+    const invoices = await Promise.all(
+      orders.map((ord) => {
+        const v = (ord.vendorId && vendorById.get(ord.vendorId.toString())) || vendorByName.get(ord.vendor) || null;
+        return buildInvoiceData(ord, {
+          vendor: v,
+          customer: req.customer,
+          settings,
+        });
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      count: invoices.length,
+      invoices,
+    });
+  } catch (error) {
+    console.error('[Customer Invoices Error]:', error);
+    return res.status(500).json({ success: false, message: error.message, invoices: [] });
+  }
+});
+
+// @route   GET /api/customer/orders/:id/invoice
+// @desc    Get single dynamic GST Tax Invoice JSON breakdown
+// @access  Protected (Customer)
+router.get('/:id/invoice', protectCustomer, async (req, res) => {
+  try {
+    const order = await findCustomerOrderByIdOrOrderId(req.params.id, req.customer);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order / Invoice not found' });
+    }
+    const invoice = await buildInvoiceData(order, { customer: req.customer });
+    return res.status(200).json({ success: true, invoice });
+  } catch (error) {
+    console.error('[Get Single Invoice Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/customer/orders/:id/invoice/pdf
+// @desc    Generate and download genuine A4 GST Tax Invoice PDF using PDFKit
+// @access  Protected (Customer)
+router.get('/:id/invoice/pdf', protectCustomer, async (req, res) => {
+  try {
+    const order = await findCustomerOrderByIdOrOrderId(req.params.id, req.customer);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order / Invoice not found' });
+    }
+    const invoice = await buildInvoiceData(order, { customer: req.customer });
+    const pdfBuffer = await generateInvoicePdfBuffer(invoice);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="ContractBazar_${invoice.invoiceNumber}.pdf"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    return res.status(200).send(pdfBuffer);
+  } catch (error) {
+    console.error('[Generate Invoice PDF Error]:', error);
+    return res.status(500).json({ success: false, message: 'Failed to generate PDF invoice', error: error.message });
   }
 });
 
