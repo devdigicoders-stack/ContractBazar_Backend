@@ -28,6 +28,12 @@ const {
   getCustomerDetail360,
   updateCustomerStatus,
   deleteCustomer,
+  getAdminBulkOffers,
+  createBulkOffer,
+  updateBulkOffer,
+  deleteBulkOffer,
+  getAdminBulkQuotes,
+  updateBulkQuoteStatus,
 } = require('../controllers/adminPanelController');
 
 // All panel routes are protected with protectAdmin
@@ -74,6 +80,14 @@ router.get('/orders', getOrders);
 router.post('/orders', createOrder);
 router.put('/orders/:id/status', updateOrderStatus);
 router.delete('/orders/:id', deleteOrder);
+
+// Bulk Offers & Quote Requests
+router.get('/bulk-offers', getAdminBulkOffers);
+router.post('/bulk-offers', createBulkOffer);
+router.put('/bulk-offers/:id', updateBulkOffer);
+router.delete('/bulk-offers/:id', deleteBulkOffer);
+router.get('/bulk-quotes', getAdminBulkQuotes);
+router.put('/bulk-quotes/:id', updateBulkQuoteStatus);
 
 module.exports = router;
 

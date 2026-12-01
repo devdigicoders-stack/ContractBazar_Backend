@@ -5,6 +5,8 @@ const SystemSettings = require('../models/SystemSettings');
 const Driver = require('../models/Driver');
 const Product = require('../models/Product');
 const Customer = require('../models/Customer');
+const BulkOffer = require('../models/BulkOffer');
+const BulkQuoteRequest = require('../models/BulkQuoteRequest');
 const { sendPushNotification } = require('../services/notificationService');
 
 // ==========================================
@@ -1092,6 +1094,90 @@ const deleteCustomer = async (req, res) => {
   }
 };
 
+// ==========================================
+// BULK WHOLESALE OFFERS & QUOTE REQUESTS
+// ==========================================
+const getAdminBulkOffers = async (req, res) => {
+  try {
+    await BulkOffer.seedDefaultsIfEmpty();
+    const offers = await BulkOffer.find().sort({ sortOrder: 1, createdAt: -1 });
+    return res.status(200).json({ success: true, count: offers.length, offers });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const createBulkOffer = async (req, res) => {
+  try {
+    const offer = await BulkOffer.create(req.body);
+    return res.status(201).json({ success: true, message: 'Bulk offer created', offer });
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+const updateBulkOffer = async (req, res) => {
+  try {
+    const offer = await BulkOffer.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    if (!offer) return res.status(404).json({ success: false, message: 'Bulk offer not found' });
+    return res.status(200).json({ success: true, message: 'Bulk offer updated', offer });
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+const deleteBulkOffer = async (req, res) => {
+  try {
+    const offer = await BulkOffer.findByIdAndDelete(req.params.id);
+    if (!offer) return res.status(404).json({ success: false, message: 'Bulk offer not found' });
+    return res.status(200).json({ success: true, message: 'Bulk offer deleted' });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const getAdminBulkQuotes = async (req, res) => {
+  try {
+    const quotes = await BulkQuoteRequest.find().sort({ createdAt: -1 });
+    return res.status(200).json({ success: true, count: quotes.length, quotes });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const updateBulkQuoteStatus = async (req, res) => {
+  try {
+    const { status, quotedRate, quotedTotal, adminRemarks } = req.body;
+    const quote = await BulkQuoteRequest.findById(req.params.id);
+    if (!quote) return res.status(404).json({ success: false, message: 'Bulk quote request not found' });
+
+    if (status !== undefined) quote.status = status;
+    if (quotedRate !== undefined) quote.quotedRate = quotedRate === '' ? null : Number(quotedRate);
+    if (quotedTotal !== undefined) quote.quotedTotal = quotedTotal === '' ? null : Number(quotedTotal);
+    if (adminRemarks !== undefined) quote.adminRemarks = adminRemarks;
+
+    await quote.save();
+
+    try {
+      const cust = await Customer.findById(quote.customerId);
+      if (cust && cust.fcmToken) {
+        sendPushNotification({
+          tokens: cust.fcmToken,
+          title: `💼 Bulk Quote #${quote.quoteId} Updated`,
+          body: quote.quotedRate != null
+            ? `${quote.materialTitle} ke liye ₹${quote.quotedRate}/${quote.unit} ka wholesale rate bhej diya gaya hai! Status: ${quote.status}`
+            : `Aapki bulk quote request (#${quote.quoteId}) ka status '${quote.status}' ho gaya hai.`,
+          data: { quoteId: quote.quoteId, status: quote.status, type: 'BULK_QUOTE_UPDATED' },
+        });
+      }
+    } catch (_) {}
+
+    return res.status(200).json({ success: true, message: 'Bulk quote updated', quote });
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
 module.exports = {
   getDashboardStats,
   getCategories,
@@ -1119,4 +1205,10 @@ module.exports = {
   getCustomerDetail360,
   updateCustomerStatus,
   deleteCustomer,
+  getAdminBulkOffers,
+  createBulkOffer,
+  updateBulkOffer,
+  deleteBulkOffer,
+  getAdminBulkQuotes,
+  updateBulkQuoteStatus,
 };

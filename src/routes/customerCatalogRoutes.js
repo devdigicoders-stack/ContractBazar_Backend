@@ -3,6 +3,8 @@ const router = express.Router();
 const Category = require('../models/Category');
 const Vendor = require('../models/Vendor');
 const Product = require('../models/Product');
+const BulkOffer = require('../models/BulkOffer');
+const SystemSettings = require('../models/SystemSettings');
 
 // @route   GET /api/customer/catalog/categories
 // @desc    Get all active construction categories configured by Admin
@@ -226,6 +228,98 @@ router.post('/products/:id/notify-me', async (req, res) => {
   } catch (error) {
     console.error('[Notify Me Error]:', error);
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/customer/catalog/bulk-offers
+// @desc    Get dynamic bulk wholesale offers, discounted vendor products & support contact
+// @access  Public
+router.get('/bulk-offers', async (req, res) => {
+  try {
+    const { category, search } = req.query;
+
+    // Auto-seed starter wholesale deals once if collection is empty
+    await BulkOffer.seedDefaultsIfEmpty();
+
+    const offerFilter = { isActive: true };
+    if (category && category !== 'All') {
+      offerFilter.categoryName = { $regex: new RegExp(category, 'i') };
+    }
+    if (search && typeof search === 'string' && search.trim() !== '') {
+      const rx = new RegExp(search.trim(), 'i');
+      offerFilter.$or = [
+        { title: rx },
+        { hindiTitle: rx },
+        { categoryName: rx },
+        { description: rx },
+      ];
+    }
+
+    const offers = await BulkOffer.find(offerFilter).sort({ sortOrder: 1, createdAt: -1 });
+
+    // Also pull live vendor products that currently have a discountPrice lower than price
+    const approvedVendors = await Vendor.find({ status: 'Approved', isStoreOnline: true })
+      .select('_id businessName cityTown freeDeliveryKm');
+    const vendorMap = new Map(approvedVendors.map((v) => [v._id.toString(), v]));
+    const approvedIds = approvedVendors.map((v) => v._id);
+
+    const productFilter = {
+      vendorId: { $in: approvedIds },
+      isActive: true,
+      inStock: true,
+      discountPrice: { $ne: null, $gt: 0 },
+    };
+    if (category && category !== 'All') {
+      productFilter.categoryName = { $regex: new RegExp(category, 'i') };
+    }
+    if (search && typeof search === 'string' && search.trim() !== '') {
+      const rx = new RegExp(search.trim(), 'i');
+      productFilter.$or = [{ name: rx }, { categoryName: rx }, { vendorName: rx }];
+    }
+
+    const rawDiscounted = await Product.find(productFilter).sort({ createdAt: -1 }).limit(20);
+    const discountedProducts = rawDiscounted
+      .filter((p) => p.discountPrice != null && p.discountPrice < p.price)
+      .map((p) => {
+        const v = vendorMap.get(p.vendorId.toString());
+        const savePct = Math.round(((p.price - p.discountPrice) / p.price) * 100);
+        return {
+          id: p._id,
+          name: p.name,
+          categoryName: p.categoryName,
+          brandName: p.brandName,
+          unit: p.unit,
+          price: p.price,
+          discountPrice: p.discountPrice,
+          savePercent: savePct,
+          minOrderQuantity: p.minOrderQuantity || 1,
+          vendorId: p.vendorId,
+          vendorName: v ? v.businessName : p.vendorName,
+          vendorCity: v ? v.cityTown : '',
+          freeDeliveryKm: v ? v.freeDeliveryKm : 5,
+          description: p.description,
+          image: p.image,
+        };
+      });
+
+    const settings = await SystemSettings.findOne();
+    const supportPhone = (settings && settings.supportPhone) || '+91 9876543210';
+
+    return res.status(200).json({
+      success: true,
+      count: offers.length,
+      offers,
+      discountedProducts,
+      supportPhone,
+    });
+  } catch (error) {
+    console.error('[Get Customer Bulk Offers Error]:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+      offers: [],
+      discountedProducts: [],
+    });
   }
 });
 

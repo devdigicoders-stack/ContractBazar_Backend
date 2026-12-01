@@ -6,6 +6,7 @@ const Customer = require('../models/Customer');
 const Vendor = require('../models/Vendor');
 const Category = require('../models/Category');
 const SystemSettings = require('../models/SystemSettings');
+const BulkQuoteRequest = require('../models/BulkQuoteRequest');
 const { protectCustomer } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
 
@@ -301,6 +302,105 @@ router.post('/addresses', protectCustomer, async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/customer/orders/bulk-quotes
+// @desc    Get logged-in customer's submitted bulk wholesale quote requests
+// @access  Protected (Customer)
+router.get('/bulk-quotes', protectCustomer, async (req, res) => {
+  try {
+    const customerId = req.customer._id;
+    const cleanPhone = req.customer.mobileNumber;
+
+    const quotes = await BulkQuoteRequest.find({
+      $or: [{ customerId }, { customerPhone: cleanPhone }],
+    }).sort({ createdAt: -1 });
+
+    return res.status(200).json({
+      success: true,
+      count: quotes.length,
+      quotes,
+    });
+  } catch (error) {
+    console.error('[Get Customer Bulk Quotes Error]:', error);
+    return res.status(500).json({ success: false, message: error.message, quotes: [] });
+  }
+});
+
+// @route   POST /api/customer/orders/bulk-quotes
+// @desc    Submit a bulk wholesale quote request for construction site
+// @access  Protected (Customer)
+router.post('/bulk-quotes', protectCustomer, async (req, res) => {
+  try {
+    const {
+      offerId,
+      productId,
+      vendorId,
+      materialTitle,
+      categoryName,
+      quantity,
+      unit,
+      siteAddress,
+      city,
+      targetDeliveryDate,
+      notes,
+    } = req.body;
+
+    if (!materialTitle || !quantity || Number(quantity) <= 0 || !siteAddress) {
+      return res.status(400).json({
+        success: false,
+        message: 'Material title, valid quantity, and site delivery address are required.',
+      });
+    }
+
+    const quoteId = `BQ${Date.now().toString().slice(-8)}`;
+
+    const quote = await BulkQuoteRequest.create({
+      quoteId,
+      customerId: req.customer._id,
+      customerName: req.customer.fullName || 'Contractor / Builder',
+      customerPhone: req.customer.mobileNumber,
+      offerId: offerId || null,
+      productId: productId || null,
+      vendorId: vendorId || null,
+      materialTitle: String(materialTitle).trim(),
+      categoryName: categoryName ? String(categoryName).trim() : 'General',
+      quantity: Number(quantity),
+      unit: unit ? String(unit).trim() : 'Units',
+      siteAddress: String(siteAddress).trim(),
+      city: city ? String(city).trim() : 'Lucknow',
+      targetDeliveryDate: targetDeliveryDate ? String(targetDeliveryDate).trim() : '',
+      notes: notes ? String(notes).trim() : '',
+      status: 'Pending',
+    });
+
+    try {
+      if (req.customer && req.customer.fcmToken) {
+        sendPushNotification({
+          tokens: req.customer.fcmToken,
+          title: '📦 Bulk Quote Request Received!',
+          body: `Aapki ${quote.materialTitle} (${quote.quantity} ${quote.unit}) ki wholesale quote request (#${quote.quoteId}) darj ho gayi hai. Jald hi hamari team rate share karegi.`,
+          data: {
+            quoteId: quote.quoteId,
+            type: 'BULK_QUOTE_SUBMITTED',
+          },
+        });
+      }
+    } catch (_) {}
+
+    return res.status(201).json({
+      success: true,
+      message: 'Bulk wholesale quote request submitted! Our coordinator will share best rates shortly.',
+      quote,
+    });
+  } catch (error) {
+    console.error('[Submit Bulk Quote Error]:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to submit bulk quote request',
+      error: error.message,
+    });
   }
 });
 
