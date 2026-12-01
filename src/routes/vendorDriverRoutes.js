@@ -79,8 +79,8 @@ router.post('/', protectVendor, async (req, res) => {
       rcDocument: rcDocument || '',
       profilePhoto: profilePhoto || '',
       employmentType: 'Vendor Salaried Employee',
-      city: req.vendor.cityTown || 'Lucknow',
-      state: req.vendor.state || 'Uttar Pradesh',
+      city: req.vendor.cityTown || '',
+      state: req.vendor.state || '',
       status: 'Approved', // Vendor's own employee drivers are ready for immediate dispatch
       isOnline: true,
     });
@@ -280,8 +280,12 @@ router.get('/:id/tracking', protectVendor, async (req, res) => {
     let completedCount = 0;
     let activeCount = 0;
     assignedOrders.forEach((o) => {
-      if (o.status === 'Delivered') completedCount++;
-      else if (o.status === 'Dispatched' || o.status === 'Out for Delivery') activeCount++;
+      const s = String(o.status || '');
+      if (s === 'Delivered' || s === 'Completed') {
+        completedCount++;
+      } else if (s !== 'Cancelled' && s !== 'Rejected') {
+        activeCount++;
+      }
     });
 
     return res.status(200).json({

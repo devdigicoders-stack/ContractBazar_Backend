@@ -34,6 +34,10 @@ const {
   deleteBulkOffer,
   getAdminBulkQuotes,
   updateBulkQuoteStatus,
+  getAdminSupportTickets,
+  updateAdminSupportTicket,
+  updateDriverPayoutRequest,
+  getAdminAlerts,
 } = require('../controllers/adminPanelController');
 
 // All panel routes are protected with protectAdmin
@@ -88,6 +92,16 @@ router.put('/bulk-offers/:id', updateBulkOffer);
 router.delete('/bulk-offers/:id', deleteBulkOffer);
 router.get('/bulk-quotes', getAdminBulkQuotes);
 router.put('/bulk-quotes/:id', updateBulkQuoteStatus);
+
+// Support Tickets (Customer & Vendor Disputes)
+router.get('/tickets', getAdminSupportTickets);
+router.put('/tickets/:id/status', updateAdminSupportTicket);
+
+// Driver Payout Request Settlement
+router.put('/drivers/:id/payouts/:requestId', updateDriverPayoutRequest);
+
+// Live Admin Notification Alerts Summary
+router.get('/alerts', getAdminAlerts);
 
 module.exports = router;
 

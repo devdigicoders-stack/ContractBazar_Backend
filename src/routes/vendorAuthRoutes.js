@@ -165,6 +165,8 @@ router.post('/verify-otp-and-login', async (req, res) => {
         success: false,
         isRegistered: true,
         status: vendor.status,
+        vendorName: vendor.ownerFullName || '',
+        shopName: vendor.businessName || '',
         rejectionReason: vendor.rejectionReason || '',
         message:
           vendor.status === 'Pending'
@@ -325,15 +327,117 @@ router.post('/register', async (req, res) => {
   }
 });
 
+// @route   PUT /api/vendor/auth/resubmit
+// @desc    Allow Rejected / Resubmit vendor to update application & resubmit for Admin review
+// @access  Public (verified by registered mobileNumber & non-Approved status)
+router.put('/resubmit', async (req, res) => {
+  try {
+    const {
+      mobileNumber,
+      ownerFullName,
+      alternateMobile,
+      emailAddress,
+      profilePhoto,
+      businessName,
+      businessType,
+      businessCategories,
+      businessDescription,
+      state,
+      district,
+      cityTown,
+      areaLocality,
+      fullShopAddress,
+      pincode,
+      mapLocation,
+      aadhaarNumber,
+      aadhaarFrontImg,
+      aadhaarBackImg,
+      panNumber,
+      panCardImg,
+      gstNumber,
+      shopProofDoc,
+      businessPhotos,
+    } = req.body;
+
+    if (!mobileNumber) {
+      return res.status(400).json({
+        success: false,
+        message: 'Registered mobile number is required to resubmit application',
+      });
+    }
+
+    const cleanPhone = mobileNumber.toString().trim().slice(-10);
+    const vendor = await Vendor.findOne({ mobileNumber: cleanPhone });
+
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: 'No existing vendor application found for this mobile number',
+      });
+    }
+
+    if (vendor.status === 'Approved') {
+      return res.status(400).json({
+        success: false,
+        message: 'Your account is already Approved. Please login directly.',
+      });
+    }
+
+    if (ownerFullName) vendor.ownerFullName = ownerFullName.trim();
+    if (alternateMobile !== undefined) vendor.alternateMobile = String(alternateMobile).trim();
+    if (emailAddress !== undefined) vendor.emailAddress = String(emailAddress).trim().toLowerCase();
+    if (profilePhoto !== undefined) vendor.profilePhoto = profilePhoto;
+    if (businessName) vendor.businessName = businessName.trim();
+    if (businessType) vendor.businessType = businessType;
+    if (Array.isArray(businessCategories)) vendor.businessCategories = businessCategories;
+    if (businessDescription !== undefined) vendor.businessDescription = businessDescription;
+    if (state) vendor.state = state;
+    if (district !== undefined) vendor.district = district;
+    if (cityTown !== undefined) vendor.cityTown = cityTown;
+    if (areaLocality !== undefined) vendor.areaLocality = areaLocality;
+    if (fullShopAddress) vendor.fullShopAddress = fullShopAddress.trim();
+    if (pincode) vendor.pincode = String(pincode).trim();
+    if (mapLocation !== undefined) vendor.mapLocation = mapLocation;
+    if (aadhaarNumber !== undefined) vendor.aadhaarNumber = String(aadhaarNumber).trim();
+    if (aadhaarFrontImg !== undefined) vendor.aadhaarFrontImg = aadhaarFrontImg;
+    if (aadhaarBackImg !== undefined) vendor.aadhaarBackImg = aadhaarBackImg;
+    if (panNumber !== undefined) vendor.panNumber = String(panNumber).trim().toUpperCase();
+    if (panCardImg !== undefined) vendor.panCardImg = panCardImg;
+    if (gstNumber !== undefined) vendor.gstNumber = String(gstNumber).trim().toUpperCase();
+    if (shopProofDoc !== undefined) vendor.shopProofDoc = shopProofDoc;
+    if (Array.isArray(businessPhotos)) vendor.businessPhotos = businessPhotos;
+
+    vendor.status = 'Pending';
+    vendor.rejectionReason = '';
+    await vendor.save();
+
+    const safeVendor = vendor.toObject();
+    delete safeVendor.password;
+
+    return res.status(200).json({
+      success: true,
+      message: 'Application updated & resubmitted! Status is now Pending Admin Review.',
+      vendor: safeVendor,
+    });
+  } catch (error) {
+    console.error('[Vendor Resubmit Error]:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to resubmit vendor application',
+      error: error.message,
+    });
+  }
+});
+
 // @route   GET /api/vendor/auth/status/:phone
 // @desc    Check vendor application verification status by phone number
 // @access  Public
 router.get('/status/:phone', async (req, res) => {
   try {
     const { phone } = req.params;
-    const cleanPhone = phone.toString().trim();
+    const cleanPhone = phone.toString().trim().slice(-10);
 
-    const vendor = await Vendor.findOne({ mobileNumber: cleanPhone });
+    const vendor = await Vendor.findOne({ mobileNumber: cleanPhone }).select('-password');
     if (!vendor) {
       return res.status(404).json({
         success: false,
@@ -343,16 +447,7 @@ router.get('/status/:phone', async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      vendor: {
-        id: vendor._id,
-        ownerFullName: vendor.ownerFullName,
-        businessName: vendor.businessName,
-        mobileNumber: vendor.mobileNumber,
-        status: vendor.status,
-        rejectionReason: vendor.rejectionReason || '',
-        createdAt: vendor.createdAt,
-        updatedAt: vendor.updatedAt,
-      },
+      vendor,
     });
   } catch (error) {
     console.error('[Vendor Check Status Error]:', error);

@@ -10,6 +10,7 @@ const Product = require('../models/Product');
 const Category = require('../models/Category');
 const SystemSettings = require('../models/SystemSettings');
 const BulkQuoteRequest = require('../models/BulkQuoteRequest');
+const Notification = require('../models/Notification');
 const { protectCustomer } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
 const { buildInvoiceData, generateInvoicePdfBuffer } = require('../services/invoiceService');
@@ -247,8 +248,23 @@ router.post('/place', protectCustomer, async (req, res) => {
       orderNotes: orderNotes || '',
     });
 
-    // Notify Customer about Order Placed & Confirmed
+    // Notify Customer about Order Placed & Confirmed (In-App + FCM)
     try {
+      await Notification.create({
+        recipientRole: 'customer',
+        recipientId: req.customer?._id,
+        recipientPhone: newOrder.customerPhone || req.customer?.mobileNumber || '',
+        title: '🎉 Order Placed & Confirmed!',
+        body: `Aapka order (#${newOrder.orderId}) safaltapoorvak book ho gaya hai. Delivery OTP: ${deliveryOtp}`,
+        type: 'ORDER_PLACED',
+        orderId: newOrder.orderId,
+        data: {
+          orderMongoId: newOrder._id.toString(),
+          orderId: newOrder.orderId,
+          category: newOrder.category || '',
+          status: newOrder.status || 'Order Placed',
+        },
+      });
       if (req.customer && req.customer.fcmToken) {
         sendPushNotification({
           tokens: req.customer.fcmToken,
@@ -266,10 +282,24 @@ router.post('/place', protectCustomer, async (req, res) => {
       console.warn('[FCM Customer Order Place Notification Error]:', custPushErr.message);
     }
 
-    // Notify Vendor via FCM
+    // Notify Vendor via In-App Notification + FCM
     try {
       if (verifiedVendorId) {
         const vendorDoc = await Vendor.findById(verifiedVendorId);
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: verifiedVendorId,
+          recipientPhone: vendorDoc?.mobileNumber || '',
+          title: '🔔 Naya Order Prapt Hua!',
+          body: `${newOrder.customer} ne ₹${newOrder.totalAmount} ka naya order (#${newOrder.orderId}) diya hai.`,
+          type: 'NEW_ORDER',
+          orderId: newOrder.orderId,
+          data: {
+            orderMongoId: newOrder._id.toString(),
+            orderId: newOrder.orderId,
+            category: newOrder.category || '',
+          },
+        });
         if (vendorDoc && vendorDoc.fcmToken) {
           sendPushNotification({
             tokens: vendorDoc.fcmToken,
@@ -729,10 +759,41 @@ router.post('/:id/cancel', protectCustomer, async (req, res) => {
       }
     }
 
-    // Notify Vendor about cancellation
+    // Record Customer cancellation notification
+    try {
+      await Notification.create({
+        recipientRole: 'customer',
+        recipientId: order.customerId || req.customer?._id,
+        recipientPhone: order.customerPhone || req.customer?.mobileNumber || '',
+        title: '❌ Order Cancelled',
+        body: `Order (#${order.orderId}) cancel ho gaya hai. Reason: ${order.cancellationReason}`,
+        type: 'ORDER_CANCELLED',
+        orderId: order.orderId,
+        data: {
+          orderMongoId: order._id.toString(),
+          orderId: order.orderId,
+          status: 'Cancelled',
+        },
+      });
+    } catch (_) {}
+
+    // Notify Vendor about cancellation (In-App + FCM)
     try {
       if (order.vendorId) {
         const vendorDoc = await Vendor.findById(order.vendorId);
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: order.vendorId,
+          recipientPhone: vendorDoc?.mobileNumber || '',
+          title: '⚠️ Order Cancelled by Customer',
+          body: `${order.customer} ne Order (#${order.orderId}) cancel kar diya hai. Reason: ${order.cancellationReason}`,
+          type: 'ORDER_CANCELLED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+          },
+        });
         if (vendorDoc && vendorDoc.fcmToken) {
           sendPushNotification({
             tokens: vendorDoc.fcmToken,
@@ -753,6 +814,19 @@ router.post('/:id/cancel', protectCustomer, async (req, res) => {
       if (order.driverPhone) {
         const Driver = require('../models/Driver');
         const driverDoc = await Driver.findOne({ phone: order.driverPhone });
+        await Notification.create({
+          recipientRole: 'delivery',
+          recipientId: driverDoc?._id,
+          recipientPhone: driverDoc?.phone || String(order.driverPhone).trim().slice(-10),
+          title: '⚠️ Assigned Order Cancelled',
+          body: `Order (#${order.orderId}) customer dwara cancel kar diya gaya hai.`,
+          type: 'ORDER_CANCELLED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+          },
+        }).catch(() => {});
         if (driverDoc && driverDoc.fcmToken) {
           sendPushNotification({
             tokens: driverDoc.fcmToken,

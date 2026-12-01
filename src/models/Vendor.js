@@ -142,6 +142,10 @@ const vendorSchema = new mongoose.Schema(
       type: Number,
       default: 15,
     },
+    maxDeliveryRadiusKm: {
+      type: Number,
+      default: 50,
+    },
     isStoreOnline: {
       type: Boolean,
       default: true,

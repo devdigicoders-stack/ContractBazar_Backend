@@ -7,6 +7,8 @@ const Product = require('../models/Product');
 const Customer = require('../models/Customer');
 const BulkOffer = require('../models/BulkOffer');
 const BulkQuoteRequest = require('../models/BulkQuoteRequest');
+const SupportTicket = require('../models/SupportTicket');
+const Notification = require('../models/Notification');
 const { sendPushNotification } = require('../services/notificationService');
 
 // ==========================================
@@ -40,7 +42,20 @@ const getDashboardStats = async (req, res) => {
 
       // 2. Pending/Active Orders
       Order.countDocuments({
-        status: { $in: ['Pending', 'Confirmed', 'Dispatched', 'Out for Delivery'] },
+        status: {
+          $in: [
+            'Pending',
+            'Order Placed',
+            'Confirmed',
+            'Order Confirmed',
+            'Processing',
+            'Packed',
+            'Picked Up',
+            'In Transit',
+            'Dispatched',
+            'Out for Delivery',
+          ],
+        },
       }),
 
       // 3. Delivered Orders
@@ -63,7 +78,7 @@ const getDashboardStats = async (req, res) => {
         {
           $group: {
             _id: null,
-            totalRevenue: { $sum: '$totalAmount' },
+            totalRevenue: { $sum: { $ifNull: ['$grandTotal', '$totalAmount'] } },
             totalCommission: { $sum: '$adminCommission' },
             totalDeliveryCharges: { $sum: '$deliveryCharge' },
           },
@@ -82,7 +97,7 @@ const getDashboardStats = async (req, res) => {
             _id: {
               $dateToString: { format: '%Y-%m-%d', date: '$createdAt' },
             },
-            dailyRevenue: { $sum: '$totalAmount' },
+            dailyRevenue: { $sum: { $ifNull: ['$grandTotal', '$totalAmount'] } },
             dailyCommission: { $sum: '$adminCommission' },
             orderCount: { $sum: 1 },
           },
@@ -252,22 +267,45 @@ const updateVendorStatus = async (req, res) => {
 
     await vendor.save();
 
-    // Trigger FCM push notification to Vendor on status changes (Approved/Rejected/Blocked)
-    if (vendor.fcmToken && status) {
-      if (status === 'Approved') {
+    // Persist in-app notification & trigger FCM push to Vendor on status changes
+    if (status === 'Approved' || status === 'Rejected' || status === 'Resubmit') {
+      const notifTitle =
+        status === 'Approved'
+          ? '🎉 Account Approved!'
+          : status === 'Rejected'
+          ? '⚠️ Account Application Rejected'
+          : '📝 Document Resubmission Requested';
+      const notifBody =
+        status === 'Approved'
+          ? 'Admin dwara aapka Vendor account verify aur approve kar diya gaya hai. Ab aap orders lena shuru kar sakte hain!'
+          : status === 'Rejected'
+          ? (rejectionReason
+              ? `Aapka account reject ho gaya hai: ${rejectionReason}`
+              : 'Aapka application approve nahi ho saka. Kripya details check karein.')
+          : (rejectionReason
+              ? `Admin ne documents resubmit karne ko kaha hai: ${rejectionReason}`
+              : 'Kripya apne KYC / shop documents update karke resubmit karein.');
+
+      await Notification.create({
+        recipientRole: 'vendor',
+        recipientId: vendor._id,
+        recipientPhone: vendor.mobileNumber || '',
+        title: notifTitle,
+        body: notifBody,
+        type: 'ADMIN_APPROVAL',
+        data: {
+          status: vendor.status,
+          rejectionReason: rejectionReason || '',
+        },
+      }).catch((e) => console.warn('[Vendor Status Notification Save Error]:', e.message));
+
+      if (vendor.fcmToken) {
         sendPushNotification({
           tokens: vendor.fcmToken,
-          title: '🎉 Badhaai Ho! Account Approved',
-          body: 'Admin dwara aapka Vendor account verify aur approve kar diya gaya hai. Ab aap orders lena shuru kar sakte hain!',
-          data: { type: 'ACCOUNT_STATUS', status: 'Approved' }
-        }).catch((e) => console.warn('[FCM Vendor Approve Error]:', e.message));
-      } else if (status === 'Rejected') {
-        sendPushNotification({
-          tokens: vendor.fcmToken,
-          title: '⚠️ Account Application Rejected',
-          body: rejectionReason ? `Aapka account reject ho gaya hai: ${rejectionReason}` : 'Aapka application approve nahi ho saka. Kripya details check karein.',
-          data: { type: 'ACCOUNT_STATUS', status: 'Rejected' }
-        }).catch((e) => console.warn('[FCM Vendor Reject Error]:', e.message));
+          title: notifTitle,
+          body: notifBody,
+          data: { type: 'ACCOUNT_STATUS', status: vendor.status },
+        }).catch((e) => console.warn('[FCM Vendor Status Push Error]:', e.message));
       }
     }
 
@@ -750,8 +788,8 @@ const createDriver = async (req, res) => {
       drivingLicenseNumber: drivingLicenseNumber ? drivingLicenseNumber.trim().toUpperCase() : '',
       aadhaarNumber: aadhaarNumber || '',
       employmentType: 'Vendor Salaried Employee',
-      city: city || 'Lucknow',
-      state: state || 'Uttar Pradesh',
+      city: city || '',
+      state: state || '',
       status: status || 'Approved',
       isOnline: isOnline !== undefined ? isOnline : true,
       totalTripsCompleted: 0,
@@ -873,19 +911,27 @@ const getVendorDetail360 = async (req, res) => {
 const getDriverDetail360 = async (req, res) => {
   try {
     const { id } = req.params;
-    const driver = await Driver.findById(id).populate('vendorId', 'businessName ownerName contactNumber fullShopAddress');
+    const driver = await Driver.findById(id).populate(
+      'vendorId',
+      'businessName ownerFullName mobileNumber alternateMobile fullShopAddress cityTown state'
+    );
     if (!driver) {
       return res.status(404).json({ success: false, message: 'Driver not found' });
     }
 
-    // Find all trips assigned to this driver by phone or name or vehicleNumber
-    const assignedOrders = await Order.find({
-      $or: [
-        { driverPhone: driver.phone },
-        { vehicleNumber: driver.vehicleNumber },
-        { driver: driver.name },
-      ]
-    }).sort({ createdAt: -1 });
+    // Find all trips assigned to this driver by phone or non-empty vehicleNumber
+    const driverOr = [];
+    if (driver.phone) driverOr.push({ driverPhone: driver.phone });
+    if (driver.vehicleNumber && driver.vehicleNumber.trim().length > 0) {
+      driverOr.push({ vehicleNumber: driver.vehicleNumber.trim() });
+    }
+    if (driver.name && driver.name.trim().length > 0 && driverOr.length === 0) {
+      driverOr.push({ driver: driver.name.trim() });
+    }
+
+    const assignedOrders = driverOr.length
+      ? await Order.find({ $or: driverOr }).sort({ createdAt: -1 })
+      : [];
 
     let totalTrips = assignedOrders.length;
     let completedTrips = 0;
@@ -893,10 +939,13 @@ const getDriverDetail360 = async (req, res) => {
     let totalDriverEarnings = 0;
 
     assignedOrders.forEach((o) => {
-      const charge = Number(o.deliveryCharge) || 450;
-      totalDriverEarnings += charge;
-      if (o.status === 'Delivered') completedTrips++;
-      else if (o.status === 'Dispatched' || o.status === 'Out for Delivery') activeTrips++;
+      const charge = Number(o.deliveryCharge) || 0;
+      if (o.status === 'Delivered' || o.status === 'Completed') {
+        totalDriverEarnings += charge;
+        completedTrips++;
+      } else if (o.status !== 'Cancelled' && o.status !== 'Rejected') {
+        activeTrips++;
+      }
     });
 
     return res.status(200).json({
@@ -1159,14 +1208,28 @@ const updateBulkQuoteStatus = async (req, res) => {
     await quote.save();
 
     try {
+      const notifTitle = `💼 Bulk Quote #${quote.quoteId} Updated`;
+      const notifBody =
+        quote.quotedRate != null
+          ? `${quote.materialTitle} ke liye ₹${quote.quotedRate}/${quote.unit} ka wholesale rate bhej diya gaya hai! Status: ${quote.status}`
+          : `Aapki bulk quote request (#${quote.quoteId}) ka status '${quote.status}' ho gaya hai.`;
+
+      await Notification.create({
+        recipientRole: 'customer',
+        recipientId: quote.customerId,
+        recipientPhone: quote.customerPhone || '',
+        title: notifTitle,
+        body: notifBody,
+        type: 'BULK_QUOTE',
+        data: { quoteId: quote.quoteId, status: quote.status },
+      }).catch(() => {});
+
       const cust = await Customer.findById(quote.customerId);
       if (cust && cust.fcmToken) {
         sendPushNotification({
           tokens: cust.fcmToken,
-          title: `💼 Bulk Quote #${quote.quoteId} Updated`,
-          body: quote.quotedRate != null
-            ? `${quote.materialTitle} ke liye ₹${quote.quotedRate}/${quote.unit} ka wholesale rate bhej diya gaya hai! Status: ${quote.status}`
-            : `Aapki bulk quote request (#${quote.quoteId}) ka status '${quote.status}' ho gaya hai.`,
+          title: notifTitle,
+          body: notifBody,
           data: { quoteId: quote.quoteId, status: quote.status, type: 'BULK_QUOTE_UPDATED' },
         });
       }
@@ -1175,6 +1238,191 @@ const updateBulkQuoteStatus = async (req, res) => {
     return res.status(200).json({ success: true, message: 'Bulk quote updated', quote });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+// ==========================================
+// ADMIN SUPPORT TICKETS, PAYOUT SETTLEMENT & LIVE ALERTS
+// ==========================================
+const getAdminSupportTickets = async (req, res) => {
+  try {
+    const { status, role, search } = req.query;
+    const filter = {};
+    if (status && status !== 'All') filter.status = status;
+    if (role && role !== 'All') filter.requesterRole = role.toLowerCase();
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      filter.$or = [
+        { ticketId: { $regex: q, $options: 'i' } },
+        { subject: { $regex: q, $options: 'i' } },
+        { customerName: { $regex: q, $options: 'i' } },
+        { vendorName: { $regex: q, $options: 'i' } },
+        { customerPhone: { $regex: q, $options: 'i' } },
+        { vendorPhone: { $regex: q, $options: 'i' } },
+        { orderId: { $regex: q, $options: 'i' } },
+      ];
+    }
+
+    const tickets = await SupportTicket.find(filter).sort({ createdAt: -1 }).lean();
+    return res.status(200).json({ success: true, count: tickets.length, tickets });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const updateAdminSupportTicket = async (req, res) => {
+  try {
+    const { status, adminReply } = req.body || {};
+    const ticket = await SupportTicket.findById(req.params.id);
+    if (!ticket) {
+      return res.status(404).json({ success: false, message: 'Support ticket not found' });
+    }
+
+    if (status) ticket.status = status;
+    if (adminReply !== undefined) ticket.adminReply = String(adminReply).trim();
+    if (status === 'Resolved' || status === 'Closed') {
+      ticket.resolvedAt = new Date();
+    }
+    await ticket.save();
+
+    // Notify requester (Customer or Vendor) via In-App Notification + FCM
+    try {
+      const role = ticket.requesterRole === 'vendor' ? 'vendor' : 'customer';
+      const recipientId = role === 'vendor' ? ticket.vendor : ticket.customer;
+      const recipientPhone = role === 'vendor' ? ticket.vendorPhone : ticket.customerPhone;
+      const title = `🎫 Ticket #${ticket.ticketId} — ${ticket.status}`;
+      const body = ticket.adminReply
+        ? `Admin reply: ${ticket.adminReply}`
+        : `Aapke support ticket "${ticket.subject}" ka status '${ticket.status}' ho gaya hai.`;
+
+      await Notification.create({
+        recipientRole: role,
+        recipientId,
+        recipientPhone: recipientPhone || '',
+        title,
+        body,
+        type: 'SUPPORT_TICKET',
+        orderId: ticket.orderId || '',
+        data: { ticketId: ticket.ticketId, status: ticket.status },
+      }).catch(() => {});
+
+      const userDoc =
+        role === 'vendor' && ticket.vendor
+          ? await Vendor.findById(ticket.vendor).select('fcmToken')
+          : role === 'customer' && ticket.customer
+          ? await Customer.findById(ticket.customer).select('fcmToken')
+          : null;
+      if (userDoc && userDoc.fcmToken) {
+        sendPushNotification({
+          tokens: userDoc.fcmToken,
+          title,
+          body,
+          data: { ticketId: ticket.ticketId, status: ticket.status, type: 'SUPPORT_TICKET' },
+        }).catch(() => {});
+      }
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: true,
+      message: `Ticket ${ticket.ticketId} updated to ${ticket.status}`,
+      ticket,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const updateDriverPayoutRequest = async (req, res) => {
+  try {
+    const { id, requestId } = req.params;
+    const { status, note } = req.body || {};
+    if (!['Pending', 'Approved', 'Settled'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid payout status' });
+    }
+
+    const driver = await Driver.findById(id);
+    if (!driver) {
+      return res.status(404).json({ success: false, message: 'Driver not found' });
+    }
+
+    const payout = (driver.payoutRequests || []).find((p) => p.requestId === requestId);
+    if (!payout) {
+      return res.status(404).json({ success: false, message: 'Payout request not found' });
+    }
+
+    const prevStatus = payout.status;
+    payout.status = status;
+    if (note !== undefined) payout.note = String(note).trim();
+
+    if (prevStatus !== 'Settled' && status === 'Settled') {
+      driver.withdrawnAmount = Number(driver.withdrawnAmount || 0) + Number(payout.amount || 0);
+    }
+    await driver.save();
+
+    try {
+      const title = `💸 Payout ${payout.requestId} — ${status}`;
+      const body =
+        status === 'Settled'
+          ? `₹${Number(payout.amount || 0).toFixed(0)} aapke bank/UPI account me settle kar diya gaya hai.`
+          : `Aapka withdrawal request ₹${Number(payout.amount || 0).toFixed(0)} (${payout.requestId}) status: ${status}`;
+
+      await Notification.create({
+        recipientRole: 'delivery',
+        recipientId: driver._id,
+        recipientPhone: driver.phone || '',
+        title,
+        body,
+        type: 'PAYOUT_UPDATE',
+        data: { requestId: payout.requestId, status, amount: payout.amount },
+      }).catch(() => {});
+
+      if (driver.fcmToken) {
+        sendPushNotification({
+          tokens: driver.fcmToken,
+          title,
+          body,
+          data: { requestId: payout.requestId, status, type: 'PAYOUT_UPDATE' },
+        }).catch(() => {});
+      }
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: true,
+      message: `Payout ${payout.requestId} marked as ${status}`,
+      driver,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const getAdminAlerts = async (req, res) => {
+  try {
+    const [pendingVendorsCount, openTicketsCount, pendingQuotesCount, driversWithPayouts, newOrdersCount] =
+      await Promise.all([
+        Vendor.countDocuments({ status: 'Pending' }),
+        SupportTicket.countDocuments({ status: { $in: ['Open', 'In Progress'] } }),
+        BulkQuoteRequest.countDocuments({ status: 'Pending' }),
+        Driver.countDocuments({ 'payoutRequests.status': { $in: ['Pending', 'Approved'] } }),
+        Order.countDocuments({ status: { $in: ['Pending', 'Order Placed'] } }),
+      ]);
+
+    const totalAlerts =
+      pendingVendorsCount + openTicketsCount + pendingQuotesCount + driversWithPayouts + newOrdersCount;
+
+    return res.status(200).json({
+      success: true,
+      totalAlerts,
+      alerts: {
+        pendingVendorsCount,
+        openTicketsCount,
+        pendingQuotesCount,
+        pendingPayoutDriversCount: driversWithPayouts,
+        newOrdersCount,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -1211,4 +1459,8 @@ module.exports = {
   deleteBulkOffer,
   getAdminBulkQuotes,
   updateBulkQuoteStatus,
+  getAdminSupportTickets,
+  updateAdminSupportTicket,
+  updateDriverPayoutRequest,
+  getAdminAlerts,
 };

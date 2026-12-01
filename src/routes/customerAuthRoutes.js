@@ -5,6 +5,7 @@ const Order = require('../models/Order');
 const BulkQuoteRequest = require('../models/BulkQuoteRequest');
 const SystemSettings = require('../models/SystemSettings');
 const SupportTicket = require('../models/SupportTicket');
+const Notification = require('../models/Notification');
 const { protectCustomer } = require('../middleware/authMiddleware');
 
 const router = express.Router();
@@ -289,7 +290,7 @@ router.get('/profile-summary', protectCustomer, async (req, res) => {
       ],
     };
 
-    const [orders, bulkQuotesCount, openTicketsCount, supportConfig] = await Promise.all([
+    const [orders, bulkQuotesCount, openTicketsCount, unreadNotificationsCount, supportConfig] = await Promise.all([
       Order.find(orderFilter).select('orderStatus totalAmount grandTotal').lean(),
       BulkQuoteRequest.countDocuments({
         $or: [
@@ -303,6 +304,14 @@ router.get('/profile-summary', protectCustomer, async (req, res) => {
           ...(phone ? [{ customerPhone: phone }] : []),
         ],
         status: { $in: ['Open', 'In Progress'] },
+      }),
+      Notification.countDocuments({
+        recipientRole: 'customer',
+        $or: [
+          { recipientId: customer._id },
+          ...(phone ? [{ recipientPhone: phone }] : []),
+        ],
+        isRead: false,
       }),
       getLiveSupportConfig(),
     ]);
@@ -330,7 +339,7 @@ router.get('/profile-summary', protectCustomer, async (req, res) => {
     const resolvedCity =
       (customer.city && customer.city.trim()) ||
       (defaultAddr && defaultAddr.city) ||
-      'Lucknow';
+      '';
 
     return res.status(200).json({
       success: true,
@@ -343,6 +352,7 @@ router.get('/profile-summary', protectCustomer, async (req, res) => {
         invoicesCount,
         bulkQuotesCount,
         openTicketsCount,
+        unreadNotificationsCount,
         totalSpent: Math.round(totalSpent),
         gstVerified,
         gstStatusLabel,
@@ -426,6 +436,74 @@ router.post('/tickets', protectCustomer, async (req, res) => {
     });
   } catch (error) {
     console.error('[Create Support Ticket Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/customer/auth/notifications
+// @desc    Get live notifications inbox & unread count for logged-in customer
+// @access  Protected (Customer)
+router.get('/notifications', protectCustomer, async (req, res) => {
+  try {
+    const phone = String(req.customer.mobileNumber || '').trim();
+    const filter = {
+      recipientRole: 'customer',
+      $or: [
+        { recipientId: req.customer._id },
+        ...(phone ? [{ recipientPhone: phone }] : []),
+      ],
+    };
+
+    const [notifications, unreadCount] = await Promise.all([
+      Notification.find(filter).sort({ createdAt: -1 }).limit(60),
+      Notification.countDocuments({ ...filter, isRead: false }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      unreadCount,
+      notifications,
+    });
+  } catch (error) {
+    console.error('[Customer Notifications Error]:', error);
+    return res.status(500).json({ success: false, message: error.message, notifications: [] });
+  }
+});
+
+// @route   PUT /api/customer/auth/notifications/read-all
+// @desc    Mark all notifications as read for logged-in customer
+// @access  Protected (Customer)
+router.put('/notifications/read-all', protectCustomer, async (req, res) => {
+  try {
+    const phone = String(req.customer.mobileNumber || '').trim();
+    await Notification.updateMany(
+      {
+        recipientRole: 'customer',
+        $or: [
+          { recipientId: req.customer._id },
+          ...(phone ? [{ recipientPhone: phone }] : []),
+        ],
+        isRead: false,
+      },
+      { $set: { isRead: true } }
+    );
+    return res.status(200).json({ success: true, message: 'All notifications marked as read' });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/customer/auth/notifications/:id/read
+// @desc    Mark single customer notification as read
+// @access  Protected (Customer)
+router.put('/notifications/:id/read', protectCustomer, async (req, res) => {
+  try {
+    await Notification.findOneAndUpdate(
+      { _id: req.params.id, recipientRole: 'customer' },
+      { $set: { isRead: true } }
+    );
+    return res.status(200).json({ success: true });
+  } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
 });

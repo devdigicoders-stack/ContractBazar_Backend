@@ -119,6 +119,24 @@ router.post('/', protectVendor, async (req, res) => {
       });
     }
 
+    const numPrice = Number(price);
+    const numDiscount =
+      discountPrice !== undefined && discountPrice !== null && String(discountPrice).trim() !== ''
+        ? Number(discountPrice)
+        : null;
+
+    if (numDiscount !== null && numDiscount >= numPrice) {
+      return res.status(400).json({
+        success: false,
+        message: 'Discount price must be less than regular selling price',
+      });
+    }
+
+    const parsedStock =
+      availableStock !== undefined && availableStock !== null && String(availableStock).trim() !== ''
+        ? Number(availableStock)
+        : 1000;
+
     const product = await Product.create({
       vendorId: req.vendor._id,
       vendorName: req.vendor.businessName,
@@ -127,20 +145,32 @@ router.post('/', protectVendor, async (req, res) => {
       brandName: brandName || '',
       qualityGrade: qualityGrade || '',
       unit,
-      price: Number(price),
-      discountPrice: discountPrice ? Number(discountPrice) : null,
-      minOrderQuantity: minOrderQuantity ? Number(minOrderQuantity) : 1,
-      maxOrderQuantity: maxOrderQuantity ? Number(maxOrderQuantity) : null,
-      availableStock: availableStock ? Number(availableStock) : 1000,
+      price: numPrice,
+      discountPrice: numDiscount,
+      minOrderQuantity:
+        minOrderQuantity !== undefined && minOrderQuantity !== null && Number(minOrderQuantity) > 0
+          ? Number(minOrderQuantity)
+          : 1,
+      maxOrderQuantity:
+        maxOrderQuantity !== undefined && maxOrderQuantity !== null && String(maxOrderQuantity).trim() !== ''
+          ? Number(maxOrderQuantity)
+          : null,
+      availableStock: parsedStock,
       stockUnit: stockUnit || 'Pieces',
-      inStock: inStock !== undefined ? inStock : true,
+      inStock: inStock !== undefined ? Boolean(inStock) && parsedStock > 0 : parsedStock > 0,
       image: image || (images && images.length > 0 ? images[0] : ''),
       images: images || [],
       description: description || '',
       dimensions: dimensions || '',
       weight: weight || '',
-      freeDeliveryDistanceKm: freeDeliveryDistanceKm ? Number(freeDeliveryDistanceKm) : 5,
-      additionalDeliveryChargePerKm: additionalDeliveryChargePerKm ? Number(additionalDeliveryChargePerKm) : 15,
+      freeDeliveryDistanceKm:
+        freeDeliveryDistanceKm !== undefined && freeDeliveryDistanceKm !== null
+          ? Number(freeDeliveryDistanceKm)
+          : Number(req.vendor.freeDeliveryKm ?? 5),
+      additionalDeliveryChargePerKm:
+        additionalDeliveryChargePerKm !== undefined && additionalDeliveryChargePerKm !== null
+          ? Number(additionalDeliveryChargePerKm)
+          : Number(req.vendor.perKmCharge ?? 15),
       isActive: isActive !== undefined ? isActive : true,
     });
 

@@ -62,11 +62,11 @@ const driverSchema = new mongoose.Schema(
     },
     city: {
       type: String,
-      default: 'Lucknow',
+      default: '',
     },
     state: {
       type: String,
-      default: 'Uttar Pradesh',
+      default: '',
     },
     status: {
       type: String,
@@ -102,9 +102,29 @@ const driverSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    withdrawnAmount: {
+      type: Number,
+      default: 0,
+    },
+    bankDetails: {
+      accountHolderName: { type: String, default: '', trim: true },
+      accountNumber: { type: String, default: '', trim: true },
+      ifscCode: { type: String, default: '', trim: true },
+      bankName: { type: String, default: '', trim: true },
+      upiId: { type: String, default: '', trim: true },
+    },
+    payoutRequests: [
+      {
+        requestId: { type: String, default: '' },
+        amount: { type: Number, default: 0 },
+        status: { type: String, enum: ['Pending', 'Approved', 'Settled'], default: 'Pending' },
+        note: { type: String, default: '' },
+        requestedAt: { type: Date, default: Date.now },
+      },
+    ],
     rating: {
       type: Number,
-      default: 4.8,
+      default: 0,
     },
     fcmToken: {
       type: String,

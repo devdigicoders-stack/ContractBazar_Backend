@@ -8,19 +8,37 @@ const supportTicketSchema = new mongoose.Schema(
       unique: true,
       default: () => `TKT${Date.now().toString().slice(-7)}${Math.floor(10 + Math.random() * 89)}`,
     },
+    requesterRole: {
+      type: String,
+      enum: ['customer', 'vendor'],
+      default: 'customer',
+    },
     customer: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Customer',
-      required: true,
     },
     customerPhone: {
       type: String,
-      required: true,
+      default: '',
       trim: true,
     },
     customerName: {
       type: String,
-      default: 'Contractor / Builder',
+      default: '',
+      trim: true,
+    },
+    vendor: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Vendor',
+    },
+    vendorPhone: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    vendorName: {
+      type: String,
+      default: '',
       trim: true,
     },
     orderId: {
@@ -34,6 +52,7 @@ const supportTicketSchema = new mongoose.Schema(
         'Order & Delivery',
         'Material Quality',
         'Payment / Refund',
+        'Payout / Bank',
         'GST Invoice',
         'Account / Other',
       ],

@@ -6,7 +6,23 @@ const Driver = require('../models/Driver');
 const Order = require('../models/Order');
 const Vendor = require('../models/Vendor');
 const Customer = require('../models/Customer');
+const SystemSettings = require('../models/SystemSettings');
+const Notification = require('../models/Notification');
 const { sendPushNotification } = require('../services/notificationService');
+
+async function resolveVendorMeta(vendorId, vendorName) {
+  let vendor = null;
+  if (vendorId && mongoose.Types.ObjectId.isValid(vendorId)) {
+    vendor = await Vendor.findById(vendorId).select(
+      'businessName mobileNumber alternateMobile fullShopAddress cityTown state bankDetails'
+    ).lean();
+  } else if (vendorName) {
+    vendor = await Vendor.findOne({ businessName: vendorName }).select(
+      'businessName mobileNumber alternateMobile fullShopAddress cityTown state bankDetails'
+    ).lean();
+  }
+  return vendor;
+}
 
 // Helper to generate JWT Token
 const generateToken = (id) => {
@@ -93,6 +109,10 @@ router.post('/verify-otp', async (req, res) => {
     await driver.save();
 
     const token = generateToken(driver._id);
+    const vendorDoc = await resolveVendorMeta(driver.vendorId, driver.vendorName);
+    const vendorAddress = vendorDoc
+      ? [vendorDoc.fullShopAddress, vendorDoc.cityTown, vendorDoc.state].filter(Boolean).join(', ')
+      : '';
 
     return res.status(200).json({
       success: true,
@@ -107,20 +127,23 @@ router.post('/verify-otp', async (req, res) => {
         vehicleType: driver.vehicleType,
         vehicleNumber: driver.vehicleNumber,
         vendorId: driver.vendorId,
-        vendorName: driver.vendorName || 'Contract Bazar Bhattha',
-        vendorPhone: '9876543210',
+        vendorName: driver.vendorName || vendorDoc?.businessName || 'Contract Bazar Partner',
+        vendorPhone: vendorDoc?.mobileNumber || vendorDoc?.alternateMobile || '',
+        vendorAddress,
         isOnline: driver.isOnline,
         todayEarnings: driver.totalEarnings || 0,
+        withdrawnAmount: driver.withdrawnAmount || 0,
         completedTripsToday: driver.totalTripsCompleted || 0,
-        rating: driver.rating || 4.9,
+        rating: driver.rating || 0,
         drivingLicenseNumber: driver.drivingLicenseNumber || '',
         drivingLicenseDocument: driver.drivingLicenseDocument || '',
         aadhaarNumber: driver.aadhaarNumber || '',
         aadhaarDocument: driver.aadhaarDocument || '',
         rcDocument: driver.rcDocument || '',
         profilePhoto: driver.profilePhoto || '',
-        city: driver.city || 'Lucknow',
-        state: driver.state || 'Uttar Pradesh',
+        bankDetails: driver.bankDetails || {},
+        city: driver.city || vendorDoc?.cityTown || '',
+        state: driver.state || vendorDoc?.state || '',
         status: driver.status || 'Approved',
       },
     });
@@ -140,29 +163,64 @@ router.post('/verify-otp', async (req, res) => {
 router.get('/orders/assigned', async (req, res) => {
   try {
     const { phone, vehicleNumber } = req.query;
+    const cleanPhone = (phone || '').toString().trim();
+    const cleanVehicle = (vehicleNumber || '').toString().trim();
 
-    const filter = {
-      status: { $nin: ['Cancelled', 'Order Placed', 'Pending', 'Incoming'] },
-    };
-
-    if (phone || vehicleNumber) {
-      filter.$or = [];
-      if (phone) {
-        const clean = phone.toString().trim().slice(-10);
-        filter.$or.push({ driverPhone: phone.toString().trim() });
-        if (clean) filter.$or.push({ driverPhone: new RegExp(`${clean}$`) });
-      }
-      if (vehicleNumber) {
-        filter.$or.push({ vehicleNumber: vehicleNumber.toString().trim() });
-      }
+    if (!cleanPhone && !cleanVehicle) {
+      return res.status(200).json({ success: true, count: 0, orders: [] });
     }
 
-    const orders = await Order.find(filter).sort({ createdAt: -1 });
+    const filter = {
+      status: { $nin: ['Cancelled', 'Rejected', 'Order Placed', 'Pending', 'Incoming'] },
+      $or: [],
+    };
+
+    if (cleanPhone) {
+      const last10 = cleanPhone.slice(-10);
+      filter.$or.push({ driverPhone: cleanPhone });
+      if (last10) filter.$or.push({ driverPhone: new RegExp(`${last10}$`) });
+    }
+    if (cleanVehicle) {
+      filter.$or.push({ vehicleNumber: cleanVehicle });
+    }
+
+    const orders = await Order.find(filter).sort({ createdAt: -1 }).lean();
+
+    const vendorIds = [
+      ...new Set(orders.map((o) => o.vendorId?.toString()).filter(Boolean)),
+    ];
+    const vendors = vendorIds.length
+      ? await Vendor.find({ _id: { $in: vendorIds } })
+          .select('businessName mobileNumber alternateMobile fullShopAddress cityTown state bankDetails')
+          .lean()
+      : [];
+    const vendorMap = {};
+    for (const v of vendors) {
+      vendorMap[v._id.toString()] = v;
+    }
+
+    const enrichedOrders = orders.map((o) => {
+      const v = o.vendorId ? vendorMap[o.vendorId.toString()] : null;
+      const resolvedVendorAddress =
+        o.vendorAddress ||
+        (v
+          ? [v.fullShopAddress, v.cityTown, v.state].filter(Boolean).join(', ')
+          : '');
+      const resolvedVendorPhone =
+        o.vendorPhone || v?.mobileNumber || v?.alternateMobile || '';
+      const vendorUpiId = v?.bankDetails?.upiId || '';
+      return {
+        ...o,
+        vendorAddress: resolvedVendorAddress,
+        vendorPhone: resolvedVendorPhone,
+        vendorUpiId,
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      count: orders.length,
-      orders,
+      count: enrichedOrders.length,
+      orders: enrichedOrders,
     });
   } catch (error) {
     console.error('[Delivery Assigned Orders Error]:', error);
@@ -276,30 +334,64 @@ router.put('/orders/:id/status', async (req, res) => {
 
     await order.save();
 
-    // Push notification to Customer if applicable
-    if (custNotifTitle && order.customerId) {
+    // Push + in-app notification to Customer if applicable
+    if (custNotifTitle) {
       try {
-        const custDoc = await Customer.findById(order.customerId);
-        if (custDoc && custDoc.fcmToken) {
-          sendPushNotification({
-            tokens: custDoc.fcmToken,
-            title: custNotifTitle,
-            body: custNotifBody,
-            data: {
-              orderId: order.orderId,
-              status: order.status,
-              internalStatus: order.internalStatus,
-              type: 'ORDER_STATUS_UPDATE',
-            },
-          });
+        await Notification.create({
+          recipientRole: 'customer',
+          recipientId: order.customerId,
+          recipientPhone: order.customerPhone || '',
+          title: custNotifTitle,
+          body: custNotifBody,
+          type: 'ORDER_DISPATCHED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            status: order.status,
+            internalStatus: order.internalStatus,
+          },
+        }).catch(() => {});
+
+        if (order.customerId) {
+          const custDoc = await Customer.findById(order.customerId);
+          if (custDoc && custDoc.fcmToken) {
+            sendPushNotification({
+              tokens: custDoc.fcmToken,
+              title: custNotifTitle,
+              body: custNotifBody,
+              data: {
+                orderId: order.orderId,
+                status: order.status,
+                internalStatus: order.internalStatus,
+                type: 'ORDER_STATUS_UPDATE',
+              },
+            });
+          }
         }
       } catch (e) {}
     }
 
-    // Push notification to Vendor if applicable
+    // Push + in-app notification to Vendor if applicable
     if (vendorNotifTitle && order.vendorId) {
       try {
         const vendorDoc = await Vendor.findById(order.vendorId);
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: order.vendorId,
+          recipientPhone: vendorDoc?.mobileNumber || '',
+          title: vendorNotifTitle,
+          body: vendorNotifBody,
+          type: 'ORDER_STATUS',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            status: order.status,
+            internalStatus: order.internalStatus,
+          },
+        }).catch(() => {});
+
         if (vendorDoc && vendorDoc.fcmToken) {
           sendPushNotification({
             tokens: vendorDoc.fcmToken,
@@ -383,6 +475,7 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
     });
 
     // Payment collection logic (Flipkart style: Cash Collected / Pre-paid Online)
+    const finalOrderTotal = Number(order.grandTotal ?? order.totalAmount ?? 0);
     if (order.paymentMode === 'COD') {
       order.paymentStatus = 'Paid';
       order.paymentCollectedByDriver = paymentCollected !== false;
@@ -390,6 +483,8 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
     } else {
       order.paymentStatus = 'Paid';
     }
+    order.advancePaid = finalOrderTotal;
+    order.balanceAmount = 0;
 
     if (proofImage) {
       order.proofOfDeliveryImage = proofImage;
@@ -399,6 +494,7 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
     }
     await order.save();
 
+    const earnedFee = Number(order.deliveryCharge || 0);
     // Increment driver stats and earnings
     if (order.driverPhone) {
       await Driver.findOneAndUpdate(
@@ -406,14 +502,29 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
         {
           $inc: {
             totalTripsCompleted: 1,
-            totalEarnings: order.deliveryCharge || 450,
+            totalEarnings: earnedFee,
           },
         }
       );
     }
 
-    // 1. Notify Customer that order has been delivered
+    // 1. Notify Customer that order has been delivered (In-App + FCM)
     try {
+      await Notification.create({
+        recipientRole: 'customer',
+        recipientId: order.customerId,
+        recipientPhone: order.customerPhone || '',
+        title: '🎉 Material Delivered Ho Gaya!',
+        body: `Aapka order (#${order.orderId}) safaltapoorvak deliver ho gaya hai.`,
+        type: 'ORDER_DELIVERED',
+        orderId: order.orderId,
+        data: {
+          orderMongoId: order._id.toString(),
+          orderId: order.orderId,
+          status: 'Delivered',
+        },
+      }).catch(() => {});
+
       if (order.customerId) {
         const custDoc = await Customer.findById(order.customerId);
         if (custDoc && custDoc.fcmToken) {
@@ -434,15 +545,34 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
       console.warn('[FCM Deliver Cust Error]:', pushErr.message);
     }
 
-    // 2. Notify Vendor that delivery is complete & payment collected
+    // 2. Notify Vendor that delivery is complete & payment collected (In-App + FCM)
     try {
       if (order.vendorId) {
-        const vendorDoc = await Vendor.findById(order.vendorId);
+        const vendorDoc = await Vendor.findByIdAndUpdate(
+          order.vendorId,
+          { $inc: { deliveredOrdersCount: 1 } },
+          { new: true }
+        );
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: order.vendorId,
+          recipientPhone: vendorDoc?.mobileNumber || '',
+          title: '💰 Order Delivered & Payment Done!',
+          body: `Driver ne Order (#${order.orderId}) deliver kar diya hai. Total: ₹${finalOrderTotal}`,
+          type: 'ORDER_DELIVERED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            status: 'Delivered',
+          },
+        }).catch(() => {});
+
         if (vendorDoc && vendorDoc.fcmToken) {
           sendPushNotification({
             tokens: vendorDoc.fcmToken,
             title: '💰 Order Delivered & Payment Done!',
-            body: `Driver ne Order (#${order.orderId}) deliver kar diya hai. Total: ₹${order.totalAmount}`,
+            body: `Driver ne Order (#${order.orderId}) deliver kar diya hai. Total: ₹${finalOrderTotal}`,
             data: {
               orderId: order.orderId,
               category: order.category || '',
@@ -456,10 +586,25 @@ router.post('/orders/:id/verify-and-complete', async (req, res) => {
       console.warn('[FCM Deliver Vendor Error]:', pushErr.message);
     }
 
-    // 3. Notify Driver Confirmation
+    // 3. Notify Driver Confirmation (In-App + FCM)
     try {
       if (order.driverPhone) {
         const driverDoc = await Driver.findOne({ phone: order.driverPhone });
+        await Notification.create({
+          recipientRole: 'delivery',
+          recipientId: driverDoc?._id,
+          recipientPhone: driverDoc?.phone || String(order.driverPhone).trim().slice(-10),
+          title: '✅ Trip Successfully Completed!',
+          body: `Order (#${order.orderId}) safaltapoorvak deliver ho gaya.${earnedFee > 0 ? ` Delivery fee: ₹${earnedFee}` : ''}`,
+          type: 'TRIP_COMPLETED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            status: 'Delivered',
+          },
+        }).catch(() => {});
+
         if (driverDoc && driverDoc.fcmToken) {
           sendPushNotification({
             tokens: driverDoc.fcmToken,
@@ -559,62 +704,195 @@ router.put('/profile/status', async (req, res) => {
   }
 });
 
+// Helper to build consistent driver wallet payload
+async function buildDriverWalletPayload(driver) {
+  const cleanPhone = String(driver.phone || '').trim();
+  const cleanVehicle = String(driver.vehicleNumber || '').trim();
+  const orConds = [];
+  if (cleanPhone) {
+    const last10 = cleanPhone.slice(-10);
+    orConds.push({ driverPhone: cleanPhone });
+    if (last10) orConds.push({ driverPhone: new RegExp(`${last10}$`) });
+  }
+  if (cleanVehicle) {
+    orConds.push({ vehicleNumber: cleanVehicle });
+  }
+
+  const completedOrders = orConds.length
+    ? await Order.find({
+        $or: orConds,
+        status: { $in: ['Delivered', 'Completed'] },
+      })
+        .sort({ deliveredAt: -1, updatedAt: -1 })
+        .lean()
+    : [];
+
+  const totalEarned = completedOrders.reduce(
+    (sum, o) => sum + Number(o.deliveryCharge || 0),
+    0
+  );
+  const requests = Array.isArray(driver.payoutRequests) ? driver.payoutRequests : [];
+  const pendingAmount = requests
+    .filter((r) => r.status === 'Pending' || r.status === 'Approved')
+    .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+  const withdrawnTotal = Number(driver.withdrawnAmount || 0);
+  const availableBalance = Math.max(0, totalEarned - withdrawnTotal - pendingAmount);
+
+  const bank = driver.bankDetails || {};
+  return {
+    totalEarnings: totalEarned,
+    withdrawnAmount: withdrawnTotal,
+    pendingWithdrawalAmount: pendingAmount,
+    availableBalance,
+    completedTripsCount: completedOrders.length,
+    driverName: driver.name,
+    vehicleNumber: driver.vehicleNumber || '',
+    employmentType: driver.employmentType || 'Vendor Salaried Employee',
+    bankDetails: {
+      accountHolderName: bank.accountHolderName || driver.name || '',
+      bankName: bank.bankName || '',
+      accountNumber: bank.accountNumber || '',
+      ifscCode: bank.ifscCode || '',
+      upiId: bank.upiId || '',
+    },
+    payoutRequests: [...requests].sort(
+      (a, b) => new Date(b.requestedAt || 0) - new Date(a.requestedAt || 0)
+    ),
+    trips: completedOrders.map((o) => ({
+      orderId: o.orderId,
+      customer: o.customer,
+      vendor: o.vendor,
+      amount: Number(o.deliveryCharge || 0),
+      orderTotal: Number(o.grandTotal ?? o.totalAmount ?? 0),
+      date: o.deliveredAt || o.updatedAt,
+      paymentMode: o.collectedPaymentMode || o.paymentMode || 'COD',
+    })),
+  };
+}
+
 // @route   GET /api/delivery/wallet
-// @desc    Get driver wallet summary, total earnings, payout history
+// @desc    Get driver wallet summary, total earnings, bank & payout history
 // @access  Public / Protected
 router.get('/wallet', async (req, res) => {
   try {
     const { phone } = req.query;
-    if (!phone) {
+    if (!phone || !String(phone).trim()) {
       return res.status(400).json({ success: false, message: 'Driver phone is required' });
     }
 
-    const driver = await Driver.findOne({ phone: phone.trim() });
+    const cleanPhone = String(phone).trim().slice(-10);
+    const driver = await Driver.findOne({ phone: new RegExp(`${cleanPhone}$`) });
     if (!driver) {
       return res.status(404).json({ success: false, message: 'Driver not found' });
     }
 
-    // Fetch all completed orders for this driver
-    const completedOrders = await Order.find({
-      $or: [{ driverPhone: phone.trim() }, { vehicleNumber: driver.vehicleNumber }],
-      status: 'Delivered',
-    }).sort({ deliveredAt: -1, updatedAt: -1 });
-
-    const totalEarned = completedOrders.reduce((sum, o) => sum + (o.deliveryCharge || 450), 0);
-    const balance = totalEarned; // Available balance
-
-    return res.status(200).json({
-      success: true,
-      wallet: {
-        totalEarnings: totalEarned,
-        availableBalance: balance,
-        completedTripsCount: completedOrders.length,
-        driverName: driver.name,
-        vehicleNumber: driver.vehicleNumber,
-        bankDetails: {
-          accountHolder: driver.name,
-          bankName: 'State Bank of India',
-          accountNumber: '••••••••4829',
-          ifscCode: 'SBIN0001234',
-        },
-        trips: completedOrders.map((o) => ({
-          orderId: o.orderId,
-          customer: o.customer,
-          vendor: o.vendor,
-          amount: o.deliveryCharge || 450,
-          date: o.deliveredAt || o.updatedAt,
-          paymentMode: o.collectedPaymentMode || o.paymentMode || 'COD',
-        })),
-      },
-    });
+    const wallet = await buildDriverWalletPayload(driver);
+    return res.status(200).json({ success: true, wallet });
   } catch (error) {
     console.error('[Driver Wallet Error]:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 });
 
+// @route   PUT /api/delivery/wallet/bank-details
+// @desc    Update driver real Bank Account / UPI details
+// @access  Public / Protected
+router.put('/wallet/bank-details', async (req, res) => {
+  try {
+    const { phone, accountHolderName, bankName, accountNumber, ifscCode, upiId } = req.body || {};
+    if (!phone) {
+      return res.status(400).json({ success: false, message: 'Driver phone is required' });
+    }
+
+    const cleanPhone = String(phone).trim().slice(-10);
+    const driver = await Driver.findOne({ phone: new RegExp(`${cleanPhone}$`) });
+    if (!driver) {
+      return res.status(404).json({ success: false, message: 'Driver not found' });
+    }
+
+    driver.bankDetails = {
+      accountHolderName: String(accountHolderName || driver.name || '').trim(),
+      bankName: String(bankName || '').trim(),
+      accountNumber: String(accountNumber || '').trim(),
+      ifscCode: String(ifscCode || '').trim().toUpperCase(),
+      upiId: String(upiId || '').trim(),
+    };
+    await driver.save();
+
+    const wallet = await buildDriverWalletPayload(driver);
+    return res.status(200).json({
+      success: true,
+      message: 'Bank & UPI details updated successfully!',
+      wallet,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   POST /api/delivery/wallet/withdraw
+// @desc    Create a real payout withdrawal request against available driver balance
+// @access  Public / Protected
+router.post('/wallet/withdraw', async (req, res) => {
+  try {
+    const { phone, amount, note } = req.body || {};
+    if (!phone) {
+      return res.status(400).json({ success: false, message: 'Driver phone is required' });
+    }
+
+    const cleanPhone = String(phone).trim().slice(-10);
+    const driver = await Driver.findOne({ phone: new RegExp(`${cleanPhone}$`) });
+    if (!driver) {
+      return res.status(404).json({ success: false, message: 'Driver not found' });
+    }
+
+    const bank = driver.bankDetails || {};
+    const hasBank = Boolean((bank.accountNumber && bank.ifscCode) || bank.upiId);
+    if (!hasBank) {
+      return res.status(400).json({
+        success: false,
+        message: 'Kripya pehle apna Bank Account ya UPI ID add karein.',
+      });
+    }
+
+    const currentWallet = await buildDriverWalletPayload(driver);
+    const reqAmount = Number(amount || currentWallet.availableBalance);
+    if (!Number.isFinite(reqAmount) || reqAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Withdrawal amount 0 se adhik hona chahiye.',
+      });
+    }
+    if (reqAmount > currentWallet.availableBalance) {
+      return res.status(400).json({
+        success: false,
+        message: `Available balance ₹${currentWallet.availableBalance.toFixed(0)} se zyada nahi nikal sakte.`,
+      });
+    }
+
+    const requestId = `PAY-${Date.now().toString().slice(-6)}`;
+    driver.payoutRequests.push({
+      requestId,
+      amount: reqAmount,
+      status: 'Pending',
+      note: String(note || '').trim(),
+      requestedAt: new Date(),
+    });
+    await driver.save();
+
+    const wallet = await buildDriverWalletPayload(driver);
+    return res.status(201).json({
+      success: true,
+      message: `Withdrawal request ${requestId} (₹${reqAmount.toFixed(0)}) submitted!`,
+      wallet,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @route   GET /api/delivery/profile
-// @desc    Get complete driver profile with uploaded KYC & Vehicle documents
+// @desc    Get complete driver profile with uploaded KYC, Vendor & Vehicle documents
 // @access  Public / Protected
 router.get('/profile', async (req, res) => {
   try {
@@ -623,38 +901,192 @@ router.get('/profile', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Driver phone is required' });
     }
 
-    const driver = await Driver.findOne({ phone: phone.trim() });
+    const cleanPhone = String(phone).trim().slice(-10);
+    const driver = await Driver.findOne({ phone: new RegExp(`${cleanPhone}$`) });
     if (!driver) {
       return res.status(404).json({ success: false, message: 'Driver profile not found' });
     }
+
+    const vendorDoc = await resolveVendorMeta(driver.vendorId, driver.vendorName);
+    const vendorAddress = vendorDoc
+      ? [vendorDoc.fullShopAddress, vendorDoc.cityTown, vendorDoc.state].filter(Boolean).join(', ')
+      : '';
 
     return res.status(200).json({
       success: true,
       driver: {
         _id: driver._id,
         id: driver._id,
+        deliveryId: `DB-${driver._id.toString().slice(-4).toUpperCase()}`,
         name: driver.name,
         phone: driver.phone,
         vehicleType: driver.vehicleType,
         vehicleNumber: driver.vehicleNumber,
         vendorId: driver.vendorId,
-        vendorName: driver.vendorName || 'Contract Bazar Bhattha',
+        vendorName: driver.vendorName || vendorDoc?.businessName || 'Contract Bazar Partner',
+        vendorPhone: vendorDoc?.mobileNumber || vendorDoc?.alternateMobile || '',
+        vendorAddress,
+        employmentType: driver.employmentType || 'Vendor Salaried Employee',
         drivingLicenseNumber: driver.drivingLicenseNumber || '',
         drivingLicenseDocument: driver.drivingLicenseDocument || '',
         aadhaarNumber: driver.aadhaarNumber || '',
         aadhaarDocument: driver.aadhaarDocument || '',
         rcDocument: driver.rcDocument || '',
         profilePhoto: driver.profilePhoto || '',
-        city: driver.city || 'Lucknow',
-        state: driver.state || 'Uttar Pradesh',
+        bankDetails: driver.bankDetails || {},
+        city: driver.city || vendorDoc?.cityTown || '',
+        state: driver.state || vendorDoc?.state || '',
         status: driver.status || 'Approved',
         isOnline: driver.isOnline,
-        rating: driver.rating || 4.9,
+        rating: driver.rating || 0,
         totalEarnings: driver.totalEarnings || 0,
+        withdrawnAmount: driver.withdrawnAmount || 0,
         totalTripsCompleted: driver.totalTripsCompleted || 0,
         createdAt: driver.createdAt,
       },
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/delivery/location
+// @desc    Update driver live GPS coordinates for vendor fleet tracking
+// @access  Public / Protected
+router.put('/location', async (req, res) => {
+  try {
+    const { phone, driverId, lat, lng, address } = req.body || {};
+    const latNum = Number(lat);
+    const lngNum = Number(lng);
+    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+      return res.status(400).json({ success: false, message: 'Valid lat and lng are required' });
+    }
+    const cleanPhone = phone ? String(phone).trim().slice(-10) : '';
+    const filter = driverId
+      ? { _id: driverId }
+      : cleanPhone
+      ? { phone: new RegExp(`${cleanPhone}$`) }
+      : null;
+    if (!filter) {
+      return res.status(400).json({ success: false, message: 'phone or driverId is required' });
+    }
+    await Driver.findOneAndUpdate(filter, {
+      $set: {
+        currentLocation: {
+          type: 'Point',
+          coordinates: [lngNum, latNum],
+          address: String(address || '').trim(),
+        },
+      },
+    });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/delivery/support-config
+// @desc    Get live helpline config from SystemSettings + assigned Vendor phone
+// @access  Public
+router.get('/support-config', async (req, res) => {
+  try {
+    let settings = await SystemSettings.findOne();
+    if (!settings) {
+      settings = await SystemSettings.create({});
+    }
+    let vendorPhone = '';
+    let vendorName = '';
+    if (req.query.phone) {
+      const cleanPhone = String(req.query.phone).trim().slice(-10);
+      const driver = await Driver.findOne({ phone: new RegExp(`${cleanPhone}$`) }).lean();
+      if (driver) {
+        const vendorDoc = await resolveVendorMeta(driver.vendorId, driver.vendorName);
+        vendorName = driver.vendorName || vendorDoc?.businessName || '';
+        vendorPhone = vendorDoc?.mobileNumber || vendorDoc?.alternateMobile || '';
+      }
+    }
+    return res.status(200).json({
+      success: true,
+      supportConfig: {
+        platformName: settings.platformName || 'Contract Bazar',
+        supportPhone: settings.supportPhone || '',
+        supportEmail: settings.supportEmail || '',
+        emergencyHelpline: settings.emergencyHelpline || '',
+        vendorName,
+        vendorPhone,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/delivery/notifications
+// @desc    Get live notifications inbox & unreadCount for driver
+// @access  Public / Protected
+router.get('/notifications', async (req, res) => {
+  try {
+    const cleanPhone = String(req.query.phone || '').trim().slice(-10);
+    const driverId = req.query.driverId ? String(req.query.driverId).trim() : '';
+    const orConds = [];
+    if (driverId && mongoose.Types.ObjectId.isValid(driverId)) {
+      orConds.push({ recipientId: driverId });
+    }
+    if (cleanPhone) {
+      orConds.push({ recipientPhone: cleanPhone });
+      orConds.push({ recipientPhone: new RegExp(`${cleanPhone}$`) });
+    }
+    if (orConds.length === 0) {
+      return res.status(200).json({ success: true, unreadCount: 0, notifications: [] });
+    }
+    const filter = { recipientRole: 'delivery', $or: orConds };
+    const [notifications, unreadCount] = await Promise.all([
+      Notification.find(filter).sort({ createdAt: -1 }).limit(60),
+      Notification.countDocuments({ ...filter, isRead: false }),
+    ]);
+    return res.status(200).json({ success: true, unreadCount, notifications });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message, notifications: [] });
+  }
+});
+
+// @route   PUT /api/delivery/notifications/read-all
+// @desc    Mark all driver notifications as read
+// @access  Public / Protected
+router.put('/notifications/read-all', async (req, res) => {
+  try {
+    const cleanPhone = String(req.body?.phone || req.query.phone || '').trim().slice(-10);
+    const driverId = String(req.body?.driverId || req.query.driverId || '').trim();
+    const orConds = [];
+    if (driverId && mongoose.Types.ObjectId.isValid(driverId)) {
+      orConds.push({ recipientId: driverId });
+    }
+    if (cleanPhone) {
+      orConds.push({ recipientPhone: cleanPhone });
+      orConds.push({ recipientPhone: new RegExp(`${cleanPhone}$`) });
+    }
+    if (orConds.length > 0) {
+      await Notification.updateMany(
+        { recipientRole: 'delivery', $or: orConds, isRead: false },
+        { $set: { isRead: true } }
+      );
+    }
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/delivery/notifications/:id/read
+// @desc    Mark single driver notification as read
+// @access  Public / Protected
+router.put('/notifications/:id/read', async (req, res) => {
+  try {
+    await Notification.findOneAndUpdate(
+      { _id: req.params.id, recipientRole: 'delivery' },
+      { $set: { isRead: true } }
+    );
+    return res.status(200).json({ success: true });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

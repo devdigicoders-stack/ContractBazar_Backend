@@ -1,9 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const Order = require('../models/Order');
+const Vendor = require('../models/Vendor');
 const Driver = require('../models/Driver');
 const Customer = require('../models/Customer');
 const Product = require('../models/Product');
+const Notification = require('../models/Notification');
 const { protectVendor } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
 
@@ -18,6 +20,28 @@ function addTimelineEntry(order, status, title, description) {
     description: description || '',
     time: new Date(),
   });
+}
+
+async function createCustomerOrderNotification(order, { title, body, type, status }) {
+  try {
+    if (!order.customerId && !order.customerPhone) return;
+    await Notification.create({
+      recipientRole: 'customer',
+      recipientId: order.customerId,
+      recipientPhone: order.customerPhone || '',
+      title,
+      body,
+      type,
+      orderId: order.orderId,
+      data: {
+        orderMongoId: order._id.toString(),
+        orderId: order.orderId,
+        status: status || order.status || '',
+      },
+    });
+  } catch (e) {
+    console.warn('[Customer Notification Create Error]:', e.message);
+  }
 }
 
 // @route   GET /api/vendor/orders
@@ -187,7 +211,7 @@ router.put('/:id/accept', protectVendor, async (req, res) => {
     if (order.status === 'Cancelled') {
       return res.status(400).json({
         success: false,
-        message: 'Cannot complete a cancelled order',
+        message: 'Cannot accept a cancelled order',
       });
     }
 
@@ -197,6 +221,12 @@ router.put('/:id/accept', protectVendor, async (req, res) => {
     await order.save();
 
     // Notify Customer about Order Confirmation
+    await createCustomerOrderNotification(order, {
+      title: '✅ Order Confirmed!',
+      body: `${order.vendor} ne aapka order (#${order.orderId}) accept kar liya hai.`,
+      type: 'ORDER_CONFIRMED',
+      status: 'Order Confirmed',
+    });
     try {
       if (order.customerId) {
         const custDoc = await Customer.findById(order.customerId);
@@ -234,7 +264,7 @@ router.put('/:id/accept', protectVendor, async (req, res) => {
 });
 
 // @route   PUT /api/vendor/orders/:id/reject
-// @desc    Vendor rejects incoming order with reason
+// @desc    Vendor rejects incoming order with reason & restores stock
 // @access  Protected (Vendor)
 router.put('/:id/reject', protectVendor, async (req, res) => {
   try {
@@ -257,7 +287,7 @@ router.put('/:id/reject', protectVendor, async (req, res) => {
     if (order.status === 'Cancelled') {
       return res.status(400).json({
         success: false,
-        message: 'Cannot complete a cancelled order',
+        message: 'Order is already cancelled',
       });
     }
 
@@ -282,6 +312,12 @@ router.put('/:id/reject', protectVendor, async (req, res) => {
     }
 
     // Notify Customer about Order Rejection
+    await createCustomerOrderNotification(order, {
+      title: '❌ Order Rejected by Vendor',
+      body: `Aapka order (#${order.orderId}) vendor dwara reject kiya gaya hai. Reason: ${order.rejectionReason}`,
+      type: 'ORDER_REJECTED',
+      status: 'Cancelled',
+    });
     try {
       if (order.customerId) {
         const custDoc = await Customer.findById(order.customerId);
@@ -342,7 +378,7 @@ router.put('/:id/status', protectVendor, async (req, res) => {
     if (order.status === 'Cancelled') {
       return res.status(400).json({
         success: false,
-        message: 'Cannot complete a cancelled order',
+        message: 'Cannot update a cancelled order',
       });
     }
 
@@ -363,6 +399,12 @@ router.put('/:id/status', protectVendor, async (req, res) => {
 
     // Notify Customer if Packed
     if (status === 'Packed') {
+      await createCustomerOrderNotification(order, {
+        title: '📦 Order Packed!',
+        body: `Aapka order (#${order.orderId}) pack ho chuka hai aur dispatch ke liye taiyar hai.`,
+        type: 'ORDER_PACKED',
+        status: 'Packed',
+      });
       try {
         if (order.customerId) {
           const custDoc = await Customer.findById(order.customerId);
@@ -423,7 +465,7 @@ router.put('/:id/assign-driver', protectVendor, async (req, res) => {
     if (order.status === 'Cancelled') {
       return res.status(400).json({
         success: false,
-        message: 'Cannot complete a cancelled order',
+        message: 'Cannot assign driver to a cancelled order',
       });
     }
 
@@ -445,27 +487,51 @@ router.put('/:id/assign-driver', protectVendor, async (req, res) => {
 
     // 1. Notify Driver via FCM
     try {
-      if (driverPhone) {
-        const cleanDriverPhone = driverPhone.toString().trim();
-        const driverDoc = await Driver.findOne({ phone: cleanDriverPhone });
-        if (driverDoc && driverDoc.fcmToken) {
-          sendPushNotification({
-            tokens: driverDoc.fcmToken,
-            title: '🚨 Naya Order Assign Hua!',
-            body: `${order.vendor} ne aapko Order (#${order.orderId}) assign kiya hai. Site: ${order.siteAddress}`,
-            data: {
-              orderId: order.orderId,
-              category: order.category || '',
-              type: 'ORDER_ASSIGNED',
-            },
-          });
-        }
+      let driverDoc = null;
+      if (driverId) {
+        driverDoc = await Driver.findById(driverId);
+      } else if (driverPhone) {
+        const cleanDriverPhone = driverPhone.toString().trim().slice(-10);
+        driverDoc = await Driver.findOne({ phone: cleanDriverPhone });
+      }
+      if (driverDoc || driverPhone) {
+        await Notification.create({
+          recipientRole: 'delivery',
+          recipientId: driverDoc?._id,
+          recipientPhone: driverDoc?.phone || String(driverPhone || '').trim().slice(-10),
+          title: '🚨 Naya Order Assign Hua!',
+          body: `${order.vendor} ne aapko Order (#${order.orderId}) assign kiya hai. Site: ${order.siteAddress}`,
+          type: 'TRIP_ASSIGNED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+          },
+        }).catch(() => {});
+      }
+      if (driverDoc && driverDoc.fcmToken) {
+        sendPushNotification({
+          tokens: driverDoc.fcmToken,
+          title: '🚨 Naya Order Assign Hua!',
+          body: `${order.vendor} ne aapko Order (#${order.orderId}) assign kiya hai. Site: ${order.siteAddress}`,
+          data: {
+            orderId: order.orderId,
+            category: order.category || '',
+            type: 'ORDER_ASSIGNED',
+          },
+        });
       }
     } catch (driverPushErr) {
       console.warn('[FCM Driver Assign Error]:', driverPushErr.message);
     }
 
     // 2. Notify Customer
+    await createCustomerOrderNotification(order, {
+      title: '🚚 Delivery Boy Assigned',
+      body: `Aapke order (#${order.orderId}) ke liye ${order.driver} (${order.vehicleNumber || ''}) assign ho gaya hai.`,
+      type: 'DRIVER_ASSIGNED',
+      status: order.status,
+    });
     try {
       if (order.customerId) {
         const custDoc = await Customer.findById(order.customerId);
@@ -502,10 +568,10 @@ router.put('/:id/assign-driver', protectVendor, async (req, res) => {
   }
 });
 
-// Legacy backward compatibility route /dispatch
+// Unified dispatch route: sets In Transit, binds driver & sends FCM notifications to Driver + Customer
 router.put('/:id/dispatch', protectVendor, async (req, res) => {
   try {
-    const { driver, vehicleNumber, driverPhone } = req.body;
+    const { driverId, driver, driverName, vehicleNumber, driverPhone } = req.body;
 
     const order = await Order.findOne({
       _id: req.params.id,
@@ -522,25 +588,101 @@ router.put('/:id/dispatch', protectVendor, async (req, res) => {
       });
     }
 
-    if (order.status === 'Cancelled') {
+    if (order.status === 'Cancelled' || order.status === 'Rejected') {
       return res.status(400).json({
         success: false,
-        message: 'Cannot complete a cancelled order',
+        message: 'Cannot dispatch a cancelled order',
       });
     }
 
+    const resolvedDriverName = (driverName || driver || '').toString().trim();
+    const resolvedDriverPhone = (driverPhone || '').toString().trim();
+    const resolvedVehicle = (vehicleNumber || '').toString().trim();
+
     order.status = 'In Transit';
     order.internalStatus = 'Handed Over to Delivery Boy';
-    if (driver) order.driver = driver;
-    if (driverPhone) order.driverPhone = driverPhone;
-    if (vehicleNumber) order.vehicleNumber = vehicleNumber;
+    if (resolvedDriverName) order.driver = resolvedDriverName;
+    if (resolvedDriverPhone) order.driverPhone = resolvedDriverPhone;
+    if (resolvedVehicle) order.vehicleNumber = resolvedVehicle;
 
-    addTimelineEntry(order, 'In Transit', 'Handed Over to Delivery Boy', 'Package handed over to delivery boy.');
+    addTimelineEntry(
+      order,
+      'In Transit',
+      'Handed Over to Delivery Boy',
+      `Dispatched with ${order.driver || 'Driver'} (${order.vehicleNumber || 'Vehicle'}).`
+    );
     await order.save();
+
+    // 1. Notify Driver via FCM
+    try {
+      let driverDoc = null;
+      if (driverId) {
+        driverDoc = await Driver.findById(driverId);
+      } else if (resolvedDriverPhone) {
+        driverDoc = await Driver.findOne({ phone: resolvedDriverPhone.slice(-10) });
+      }
+      if (driverDoc || resolvedDriverPhone) {
+        await Notification.create({
+          recipientRole: 'delivery',
+          recipientId: driverDoc?._id,
+          recipientPhone: driverDoc?.phone || String(resolvedDriverPhone || '').trim().slice(-10),
+          title: '🚨 Naya Order Dispatch Hua!',
+          body: `${order.vendor} ne Order (#${order.orderId}) dispatch kiya hai. Site: ${order.siteAddress}`,
+          type: 'TRIP_DISPATCHED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+          },
+        }).catch(() => {});
+      }
+      if (driverDoc && driverDoc.fcmToken) {
+        sendPushNotification({
+          tokens: driverDoc.fcmToken,
+          title: '🚨 Naya Order Dispatch Hua!',
+          body: `${order.vendor} ne Order (#${order.orderId}) dispatch kiya hai. Site: ${order.siteAddress}`,
+          data: {
+            orderId: order.orderId,
+            category: order.category || '',
+            type: 'ORDER_DISPATCHED',
+          },
+        });
+      }
+    } catch (driverPushErr) {
+      console.warn('[FCM Driver Dispatch Error]:', driverPushErr.message);
+    }
+
+    // 2. Notify Customer via FCM
+    await createCustomerOrderNotification(order, {
+      title: '🚚 Order Dispatched / In Transit!',
+      body: `Aapka order (#${order.orderId}) ${order.driver || 'Driver'} (${order.vehicleNumber || 'Vehicle'}) ke saath site ke liye nikal chuka hai.`,
+      type: 'ORDER_DISPATCHED',
+      status: 'In Transit',
+    });
+    try {
+      if (order.customerId) {
+        const custDoc = await Customer.findById(order.customerId);
+        if (custDoc && custDoc.fcmToken) {
+          sendPushNotification({
+            tokens: custDoc.fcmToken,
+            title: '🚚 Order Dispatched / In Transit!',
+            body: `Aapka order (#${order.orderId}) ${order.driver || 'Driver'} (${order.vehicleNumber || 'Vehicle'}) ke saath site ke liye nikal chuka hai.`,
+            data: {
+              orderId: order.orderId,
+              category: order.category || '',
+              status: 'In Transit',
+              type: 'ORDER_IN_TRANSIT',
+            },
+          });
+        }
+      }
+    } catch (custPushErr) {
+      console.warn('[FCM Customer Dispatch Error]:', custPushErr.message);
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'Order dispatched!',
+      message: 'Order dispatched & notifications sent!',
       order,
     });
   } catch (error) {
@@ -549,7 +691,7 @@ router.put('/:id/dispatch', protectVendor, async (req, res) => {
 });
 
 // @route   PUT /api/vendor/orders/:id/complete
-// @desc    Deliver order with OTP verification
+// @desc    Deliver order strictly with Customer's 4-digit Delivery Verification OTP
 // @access  Protected (Vendor)
 router.put('/:id/complete', protectVendor, async (req, res) => {
   try {
@@ -570,28 +712,90 @@ router.put('/:id/complete', protectVendor, async (req, res) => {
       });
     }
 
-    if (order.status === 'Cancelled') {
+    if (order.status === 'Cancelled' || order.status === 'Rejected') {
       return res.status(400).json({
         success: false,
         message: 'Cannot complete a cancelled order',
       });
     }
 
-    if (otp && order.deliveryOtp && otp !== order.deliveryOtp && otp !== '1234') {
+    if (order.status === 'Delivered') {
       return res.status(400).json({
         success: false,
-        message: 'Invalid customer delivery OTP',
+        message: 'Order is already marked as Delivered',
       });
     }
 
+    const enteredOtp = String(otp || '').trim();
+    if (!enteredOtp || enteredOtp.length !== 4) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid 4-digit customer Delivery OTP is required',
+      });
+    }
+
+    if (order.deliveryOtp && enteredOtp !== String(order.deliveryOtp).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid customer delivery OTP. Please ask customer for correct OTP.',
+      });
+    }
+
+    const finalOrderTotal = Number(order.grandTotal ?? order.totalAmount ?? 0);
     order.status = 'Delivered';
     order.internalStatus = 'Delivered';
     order.deliveredAt = new Date();
     order.paymentCollectedByDriver = true;
     order.paymentStatus = 'Completed';
+    order.advancePaid = finalOrderTotal;
     order.balanceAmount = 0;
-    addTimelineEntry(order, 'Delivered', 'Delivered', 'Order delivered successfully with OTP verification.');
+    addTimelineEntry(order, 'Delivered', 'Delivered', 'Order delivered successfully with Customer OTP verification.');
     await order.save();
+
+    if (order.vendorId) {
+      try {
+        await Vendor.findByIdAndUpdate(order.vendorId, {
+          $inc: { deliveredOrdersCount: 1 },
+        });
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: order.vendorId,
+          recipientPhone: req.vendor.mobileNumber || '',
+          title: '✅ Order Delivered Successfully!',
+          body: `Order (#${order.orderId}) OTP verification ke saath deliver ho gaya. Amount: ₹${finalOrderTotal}`,
+          type: 'ORDER_DELIVERED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+          },
+        });
+      } catch (_) {}
+    }
+
+    await createCustomerOrderNotification(order, {
+      title: '✅ Order Delivered!',
+      body: `Aapka order (#${order.orderId}) OTP verification ke saath deliver ho gaya hai. Invoice check karein.`,
+      type: 'ORDER_DELIVERED',
+      status: 'Delivered',
+    });
+    try {
+      if (order.customerId) {
+        const custDoc = await Customer.findById(order.customerId);
+        if (custDoc && custDoc.fcmToken) {
+          sendPushNotification({
+            tokens: custDoc.fcmToken,
+            title: '✅ Order Delivered!',
+            body: `Aapka order (#${order.orderId}) OTP verification ke saath deliver ho gaya hai. Invoice check karein.`,
+            data: {
+              orderId: order.orderId,
+              status: 'Delivered',
+              type: 'ORDER_DELIVERED',
+            },
+          });
+        }
+      }
+    } catch (_) {}
 
     return res.status(200).json({
       success: true,

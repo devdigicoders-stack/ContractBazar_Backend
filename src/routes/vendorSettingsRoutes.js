@@ -4,6 +4,9 @@ const Vendor = require('../models/Vendor');
 const Order = require('../models/Order');
 const Product = require('../models/Product');
 const Driver = require('../models/Driver');
+const SystemSettings = require('../models/SystemSettings');
+const SupportTicket = require('../models/SupportTicket');
+const Notification = require('../models/Notification');
 const { protectVendor } = require('../middleware/authMiddleware');
 
 // @route   GET /api/vendor/settings/profile
@@ -50,6 +53,7 @@ router.put('/profile', protectVendor, async (req, res) => {
       district,
       state,
       pincode,
+      mapLocation,
       gstNumber,
       profilePhoto,
     } = req.body;
@@ -67,7 +71,8 @@ router.put('/profile', protectVendor, async (req, res) => {
     if (district !== undefined) vendor.district = district;
     if (state !== undefined) vendor.state = state;
     if (pincode !== undefined) vendor.pincode = pincode;
-    if (gstNumber !== undefined) vendor.gstNumber = gstNumber;
+    if (mapLocation !== undefined) vendor.mapLocation = mapLocation;
+    if (gstNumber !== undefined) vendor.gstNumber = String(gstNumber).trim().toUpperCase();
     if (profilePhoto !== undefined) vendor.profilePhoto = profilePhoto;
 
     await vendor.save();
@@ -84,11 +89,11 @@ router.put('/profile', protectVendor, async (req, res) => {
 });
 
 // @route   PUT /api/vendor/settings/delivery-policy
-// @desc    Update Vendor Free Delivery Radius and Per-KM Charge
+// @desc    Update Vendor Free Delivery Radius, Per-KM Charge & Max Radius
 // @access  Protected (Vendor)
 router.put('/delivery-policy', protectVendor, async (req, res) => {
   try {
-    const { freeDeliveryKm, perKmCharge } = req.body;
+    const { freeDeliveryKm, perKmCharge, perKmChargeAfterFree, maxDeliveryRadiusKm } = req.body;
 
     const vendor = await Vendor.findById(req.vendor._id);
     if (!vendor) {
@@ -96,7 +101,11 @@ router.put('/delivery-policy', protectVendor, async (req, res) => {
     }
 
     if (freeDeliveryKm !== undefined) vendor.freeDeliveryKm = Number(freeDeliveryKm);
-    if (perKmCharge !== undefined) vendor.perKmCharge = Number(perKmCharge);
+    const charge = perKmCharge ?? perKmChargeAfterFree;
+    if (charge !== undefined) vendor.perKmCharge = Number(charge);
+    if (maxDeliveryRadiusKm !== undefined) {
+      vendor.maxDeliveryRadiusKm = Number(maxDeliveryRadiusKm);
+    }
 
     await vendor.save();
 
@@ -105,6 +114,7 @@ router.put('/delivery-policy', protectVendor, async (req, res) => {
       message: 'Delivery policy updated successfully!',
       freeDeliveryKm: vendor.freeDeliveryKm,
       perKmCharge: vendor.perKmCharge,
+      maxDeliveryRadiusKm: vendor.maxDeliveryRadiusKm,
     });
   } catch (error) {
     console.error('[Update Delivery Policy Error]:', error);
@@ -142,7 +152,7 @@ router.put('/store-status', protectVendor, async (req, res) => {
 });
 
 // @route   GET /api/vendor/settings/bank-payouts
-// @desc    Get vendor bank details & earnings breakdown
+// @desc    Get vendor bank details & dynamic earnings / commission / ledger breakdown
 // @access  Protected (Vendor)
 router.get('/bank-payouts', protectVendor, async (req, res) => {
   try {
@@ -151,40 +161,91 @@ router.get('/bank-payouts', protectVendor, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
 
-    const orderFilter = {
-      $or: [{ vendorId: vendor._id }, { vendor: vendor.businessName }],
-    };
+    const [orders, sysSettings] = await Promise.all([
+      Order.find({
+        $or: [{ vendorId: vendor._id }, { vendor: vendor.businessName }],
+      }).sort({ deliveredAt: -1, createdAt: -1 }),
+      SystemSettings.findOne(),
+    ]);
 
-    const orders = await Order.find(orderFilter);
-    const deliveredOrders = orders.filter((o) => o.status === 'Delivered');
+    const defaultRate = Number(sysSettings?.defaultCommissionRate ?? 5);
+    const defaultType = sysSettings?.defaultCommissionType || 'Percentage';
+    const deliveredOrders = orders.filter(
+      (o) => o.status === 'Delivered' || o.status === 'Completed'
+    );
 
-    // Calculate Online vs COD breakdown
     let totalOnline = 0;
+    let totalOnlineCommission = 0;
     let totalCOD = 0;
     let totalGross = 0;
+    let totalCommission = 0;
 
-    deliveredOrders.forEach((o) => {
-      const amt = o.totalAmount || 0;
-      totalGross += amt;
-      if (o.paymentMode === 'Online' || o.paymentMode === 'UPI') {
-        totalOnline += amt;
-      } else {
-        totalCOD += amt;
+    const orderLedger = deliveredOrders.map((o) => {
+      const gross = Number(o.grandTotal ?? o.totalAmount ?? 0);
+      let comm = Number(o.adminCommission || 0);
+
+      if (comm <= 0 && gross > 0) {
+        const customCatRate =
+          vendor.customCommissions && typeof vendor.customCommissions.get === 'function'
+            ? vendor.customCommissions.get(o.category)
+            : vendor.customCommissions?.[o.category];
+        const rate = customCatRate != null ? Number(customCatRate) : defaultRate;
+        comm =
+          defaultType === 'Flat'
+            ? Math.min(gross, rate)
+            : Math.round((gross * rate) / 100);
       }
+
+      const netShare = Math.max(0, gross - comm);
+      const isOnline =
+        o.paymentMode === 'Online' ||
+        o.paymentMode === 'UPI' ||
+        o.paymentMode === 'Razorpay';
+
+      totalGross += gross;
+      totalCommission += comm;
+      if (isOnline) {
+        totalOnline += gross;
+        totalOnlineCommission += comm;
+      } else {
+        totalCOD += gross;
+      }
+
+      return {
+        orderId: o.orderId,
+        customer: o.customer || 'Customer',
+        paymentMode: o.paymentMode || 'COD',
+        paymentStatus: o.paymentStatus || 'Completed',
+        grossAmount: Math.round(gross),
+        commission: Math.round(comm),
+        netAmount: Math.round(netShare),
+        deliveredAt: o.deliveredAt || o.updatedAt || o.createdAt,
+      };
     });
+
+    const settledPayout = Number(vendor.settledPayout || 0);
+    const onlineNetPayable = Math.max(0, totalOnline - totalOnlineCommission);
+    const pendingPayout = Math.max(0, Math.round(onlineNetPayable - settledPayout));
 
     return res.status(200).json({
       success: true,
       bankDetails: vendor.bankDetails || {},
       financials: {
-        totalGrossEarnings: totalGross,
-        totalOnlineEarnings: totalOnline,
-        totalCodeEarnings: totalCOD,
-        pendingPayout: totalOnline * 0.95, // 95% payout after platform fee placeholder
-        settledPayout: vendor.settledPayout || 0,
+        totalGrossEarnings: Math.round(totalGross),
+        totalOnlineEarnings: Math.round(totalOnline),
+        totalCodEarnings: Math.round(totalCOD),
+        totalCodeEarnings: Math.round(totalCOD),
+        totalAdminCommission: Math.round(totalCommission),
+        netVendorEarnings: Math.max(0, Math.round(totalGross - totalCommission)),
+        pendingPayout,
+        settledPayout: Math.round(settledPayout),
         deliveredOrdersCount: deliveredOrders.length,
+        commissionRateApplied: defaultRate,
+        commissionType: defaultType,
+        payoutCycleDays: Number(sysSettings?.payoutCycleDays ?? 7),
+        minPayoutAmount: Number(sysSettings?.minPayoutAmount ?? 1000),
       },
-      recentSettlements: [],
+      recentSettlements: orderLedger.slice(0, 20),
     });
   } catch (error) {
     console.error('[Get Bank Payouts Error]:', error);
@@ -227,7 +288,7 @@ router.put('/bank-details', protectVendor, async (req, res) => {
 });
 
 // @route   GET /api/vendor/settings/dashboard-summary
-// @desc    Get dashboard metrics: Total orders, today orders, delivered, total earnings, active products, drivers
+// @desc    Get accurate live dashboard metrics across all order statuses
 // @access  Protected (Vendor)
 router.get('/dashboard-summary', protectVendor, async (req, res) => {
   try {
@@ -241,12 +302,30 @@ router.get('/dashboard-summary', protectVendor, async (req, res) => {
     const orders = await Order.find(orderFilter);
 
     const totalOrders = orders.length;
-    const deliveredOrders = orders.filter((o) => o.status === 'Delivered');
-    const pendingOrders = orders.filter((o) => o.status === 'Pending' || o.status === 'Confirmed');
-    const dispatchedOrders = orders.filter((o) => o.status === 'Dispatched');
+    const deliveredOrders = orders.filter(
+      (o) => o.status === 'Delivered' || o.status === 'Completed'
+    );
+    const cancelledOrders = orders.filter(
+      (o) => o.status === 'Cancelled' || o.status === 'Rejected'
+    );
+    const newOrders = orders.filter((o) =>
+      ['Order Placed', 'Pending', 'Incoming', 'New Order'].includes(o.status)
+    );
+    const dispatchedOrders = orders.filter((o) =>
+      ['Order Assigned', 'Picked Up', 'In Transit', 'Dispatched', 'Out for Delivery'].includes(
+        o.status
+      )
+    );
+    const pendingOrders = orders.filter(
+      (o) =>
+        !['Delivered', 'Completed', 'Cancelled', 'Rejected'].includes(o.status)
+    );
 
     // Total gross sales from delivered orders
-    const totalEarnings = deliveredOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
+    const totalEarnings = deliveredOrders.reduce(
+      (sum, o) => sum + Number(o.grandTotal ?? o.totalAmount ?? 0),
+      0
+    );
 
     const activeProducts = await Product.countDocuments({ vendorId, isActive: true });
     const totalDrivers = await Driver.countDocuments({ vendorId });
@@ -255,16 +334,191 @@ router.get('/dashboard-summary', protectVendor, async (req, res) => {
       success: true,
       summary: {
         totalOrders,
+        newOrders: newOrders.length,
         pendingOrders: pendingOrders.length,
         dispatchedOrders: dispatchedOrders.length,
         deliveredOrders: deliveredOrders.length,
-        totalEarnings,
+        cancelledOrders: cancelledOrders.length,
+        totalEarnings: Math.round(totalEarnings),
         activeProducts,
         totalDrivers,
       },
     });
   } catch (error) {
     console.error('[Dashboard Summary Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/vendor/settings/support-config
+// @desc    Get live Admin helpline, email, payout cycle & vendor FAQs from SystemSettings
+// @access  Public
+router.get('/support-config', async (req, res) => {
+  try {
+    let settings = await SystemSettings.findOne();
+    if (!settings) settings = await SystemSettings.create({});
+
+    const payoutCycleDays = Number(settings.payoutCycleDays ?? 7);
+    const minPayout = Number(settings.minPayoutAmount ?? 1000);
+    const commRate = Number(settings.defaultCommissionRate ?? 5);
+    const supportEmail = settings.supportEmail || 'support@contractbazar.com';
+
+    return res.status(200).json({
+      success: true,
+      supportConfig: {
+        platformName: settings.platformName || 'Contract Bazar',
+        supportPhone: settings.supportPhone || '+91 9876543210',
+        supportEmail,
+        emergencyHelpline: settings.emergencyHelpline || '1800-123-4567',
+        payoutCycleDays,
+        minPayoutAmount: minPayout,
+        defaultCommissionRate: commRate,
+        faqs: [
+          {
+            question: 'When are online order payouts settled to my bank?',
+            answer: `Online / UPI payments are settled on a ${payoutCycleDays}-day cycle (minimum ₹${minPayout}) after deducting platform commission (default ${commRate}% unless custom rates apply). Ensure your Bank/UPI details are updated in Earnings & Payouts.`,
+          },
+          {
+            question: 'How do I complete delivery verification?',
+            answer: 'Your driver or store verifies the 4-digit OTP provided by the customer on-site after unloading materials. Never complete an order without confirming the customer OTP.',
+          },
+          {
+            question: 'How do I update daily brick / cement / sand rates?',
+            answer: 'Go to Products tab and tap "Update Rate" on any item to update price, discount price, and available stock instantly.',
+          },
+          {
+            question: 'Need help with KYC, Category access, or Order dispute?',
+            answer: `Raise a support ticket directly from this screen or email ${supportEmail}.`,
+          },
+        ],
+      },
+    });
+  } catch (error) {
+    console.error('[Vendor Support Config Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/vendor/settings/tickets
+// @desc    Get logged-in vendor's support tickets
+// @access  Protected (Vendor)
+router.get('/tickets', protectVendor, async (req, res) => {
+  try {
+    const phone = String(req.vendor.mobileNumber || '').trim();
+    const tickets = await SupportTicket.find({
+      requesterRole: 'vendor',
+      $or: [
+        { vendor: req.vendor._id },
+        ...(phone ? [{ vendorPhone: phone }] : []),
+      ],
+    }).sort({ createdAt: -1 });
+
+    return res.status(200).json({ success: true, tickets });
+  } catch (error) {
+    console.error('[Get Vendor Tickets Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   POST /api/vendor/settings/tickets
+// @desc    Raise a new vendor support / payout / order dispute ticket
+// @access  Protected (Vendor)
+router.post('/tickets', protectVendor, async (req, res) => {
+  try {
+    const { orderId, category, subject, message } = req.body;
+    if (!subject || !String(subject).trim() || !message || !String(message).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Subject and issue description are required',
+      });
+    }
+
+    const ticket = await SupportTicket.create({
+      requesterRole: 'vendor',
+      vendor: req.vendor._id,
+      vendorPhone: req.vendor.mobileNumber || '',
+      vendorName: req.vendor.businessName || req.vendor.ownerFullName || 'Vendor Partner',
+      orderId: orderId ? String(orderId).trim() : '',
+      category: category || 'Order & Delivery',
+      subject: String(subject).trim(),
+      message: String(message).trim(),
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `Ticket ${ticket.ticketId} raised successfully! Admin support will respond soon.`,
+      ticket,
+    });
+  } catch (error) {
+    console.error('[Create Vendor Ticket Error]:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/vendor/settings/notifications
+// @desc    Get live notifications inbox & unread count for logged-in vendor
+// @access  Protected (Vendor)
+router.get('/notifications', protectVendor, async (req, res) => {
+  try {
+    const phone = String(req.vendor.mobileNumber || '').trim();
+    const filter = {
+      recipientRole: 'vendor',
+      $or: [
+        { recipientId: req.vendor._id },
+        ...(phone ? [{ recipientPhone: phone }] : []),
+      ],
+    };
+
+    const [notifications, unreadCount] = await Promise.all([
+      Notification.find(filter).sort({ createdAt: -1 }).limit(60),
+      Notification.countDocuments({ ...filter, isRead: false }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      unreadCount,
+      notifications,
+    });
+  } catch (error) {
+    console.error('[Vendor Notifications Error]:', error);
+    return res.status(500).json({ success: false, message: error.message, notifications: [] });
+  }
+});
+
+// @route   PUT /api/vendor/settings/notifications/read-all
+// @desc    Mark all notifications as read for logged-in vendor
+// @access  Protected (Vendor)
+router.put('/notifications/read-all', protectVendor, async (req, res) => {
+  try {
+    const phone = String(req.vendor.mobileNumber || '').trim();
+    await Notification.updateMany(
+      {
+        recipientRole: 'vendor',
+        $or: [
+          { recipientId: req.vendor._id },
+          ...(phone ? [{ recipientPhone: phone }] : []),
+        ],
+        isRead: false,
+      },
+      { $set: { isRead: true } }
+    );
+    return res.status(200).json({ success: true, message: 'All notifications marked as read' });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/vendor/settings/notifications/:id/read
+// @desc    Mark a single notification as read
+// @access  Protected (Vendor)
+router.put('/notifications/:id/read', protectVendor, async (req, res) => {
+  try {
+    await Notification.findOneAndUpdate(
+      { _id: req.params.id, recipientRole: 'vendor' },
+      { $set: { isRead: true } }
+    );
+    return res.status(200).json({ success: true });
+  } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
