@@ -35,6 +35,20 @@ const customerSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    city: {
+      type: String,
+      trim: true,
+      default: 'Lucknow',
+    },
+    state: {
+      type: String,
+      trim: true,
+      default: 'Uttar Pradesh',
+    },
+    preferredLanguage: {
+      type: String,
+      default: 'हिंदी (Hindi)',
+    },
     savedAddresses: [
       {
         tag: { type: String, default: 'My Construction Site' },
