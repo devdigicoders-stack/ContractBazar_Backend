@@ -45,6 +45,8 @@ const customerSchema = new mongoose.Schema(
         city: { type: String, default: 'Lucknow' },
         state: { type: String, default: 'Uttar Pradesh' },
         pincode: { type: String, default: '' },
+        lat: { type: Number, default: null },
+        lng: { type: Number, default: null },
         isDefault: { type: Boolean, default: false },
       },
     ],

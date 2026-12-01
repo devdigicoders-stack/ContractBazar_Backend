@@ -345,7 +345,7 @@ router.get('/addresses', protectCustomer, async (req, res) => {
 // @access  Protected (Customer)
 router.post('/addresses', protectCustomer, async (req, res) => {
   try {
-    const { tag, contactName, contactPhone, fullAddress, landmark, city, pincode, isDefault } = req.body;
+    const { tag, contactName, contactPhone, fullAddress, landmark, city, state, pincode, lat, lng, isDefault } = req.body;
 
     if (!fullAddress) {
       return res.status(400).json({ success: false, message: 'Full site address is required' });
@@ -353,7 +353,8 @@ router.post('/addresses', protectCustomer, async (req, res) => {
 
     const customer = await Customer.findById(req.customer._id);
 
-    if (isDefault) {
+    const makeDefault = Boolean(isDefault) || customer.savedAddresses.length === 0;
+    if (makeDefault) {
       customer.savedAddresses.forEach((a) => (a.isDefault = false));
     }
 
@@ -364,15 +365,95 @@ router.post('/addresses', protectCustomer, async (req, res) => {
       fullAddress,
       landmark: landmark || '',
       city: city || 'Lucknow',
+      state: state || 'Uttar Pradesh',
       pincode: pincode || '',
-      isDefault: isDefault || customer.savedAddresses.length === 0,
+      lat: lat != null && !Number.isNaN(Number(lat)) ? Number(lat) : null,
+      lng: lng != null && !Number.isNaN(Number(lng)) ? Number(lng) : null,
+      isDefault: makeDefault,
     });
 
     await customer.save();
+    const added = customer.savedAddresses[customer.savedAddresses.length - 1];
 
     return res.status(201).json({
       success: true,
       message: 'Site address saved successfully!',
+      address: added,
+      addresses: customer.savedAddresses,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/customer/orders/addresses/:addressId
+// @desc    Update a saved site address or mark it as default
+// @access  Protected (Customer)
+router.put('/addresses/:addressId', protectCustomer, async (req, res) => {
+  try {
+    const { addressId } = req.params;
+    const customer = await Customer.findById(req.customer._id);
+    const addr = customer.savedAddresses.id(addressId);
+
+    if (!addr) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    const { tag, contactName, contactPhone, fullAddress, landmark, city, state, pincode, lat, lng, isDefault } = req.body;
+
+    if (isDefault === true) {
+      customer.savedAddresses.forEach((a) => (a.isDefault = false));
+      addr.isDefault = true;
+    }
+    if (tag !== undefined) addr.tag = tag;
+    if (contactName !== undefined) addr.contactName = contactName;
+    if (contactPhone !== undefined) addr.contactPhone = contactPhone;
+    if (fullAddress !== undefined) addr.fullAddress = fullAddress;
+    if (landmark !== undefined) addr.landmark = landmark;
+    if (city !== undefined) addr.city = city;
+    if (state !== undefined) addr.state = state;
+    if (pincode !== undefined) addr.pincode = pincode;
+    if (lat !== undefined) addr.lat = lat != null && !Number.isNaN(Number(lat)) ? Number(lat) : null;
+    if (lng !== undefined) addr.lng = lng != null && !Number.isNaN(Number(lng)) ? Number(lng) : null;
+
+    await customer.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Site address updated successfully!',
+      address: addr,
+      addresses: customer.savedAddresses,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   DELETE /api/customer/orders/addresses/:addressId
+// @desc    Delete a saved site address
+// @access  Protected (Customer)
+router.delete('/addresses/:addressId', protectCustomer, async (req, res) => {
+  try {
+    const { addressId } = req.params;
+    const customer = await Customer.findById(req.customer._id);
+    const addr = customer.savedAddresses.id(addressId);
+
+    if (!addr) {
+      return res.status(404).json({ success: false, message: 'Address not found' });
+    }
+
+    const wasDefault = addr.isDefault;
+    addr.deleteOne();
+
+    if (wasDefault && customer.savedAddresses.length > 0) {
+      customer.savedAddresses[0].isDefault = true;
+    }
+
+    await customer.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Site address deleted successfully!',
       addresses: customer.savedAddresses,
     });
   } catch (error) {
