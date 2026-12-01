@@ -7,6 +7,10 @@ const Order = require('../models/Order');
 const BulkOffer = require('../models/BulkOffer');
 const SystemSettings = require('../models/SystemSettings');
 
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // Parse "lat, lng" string or Google Maps URL into numeric { lat, lng }
 function parseCoords(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -95,11 +99,12 @@ router.get('/vendors', async (req, res) => {
     };
 
     if (category && category !== 'All') {
-      filter.businessCategories = { $regex: new RegExp(category, 'i') };
+      const catRx = new RegExp(escapeRegex(category.trim()), 'i');
+      filter.businessCategories = { $regex: catRx };
     }
 
     if (search && typeof search === 'string' && search.trim() !== '') {
-      const cleanSearch = search.trim();
+      const cleanSearch = escapeRegex(search.trim());
       filter.$or = [
         { businessName: { $regex: new RegExp(cleanSearch, 'i') } },
         { fullShopAddress: { $regex: new RegExp(cleanSearch, 'i') } },
@@ -133,7 +138,7 @@ router.get('/vendors', async (req, res) => {
           isActive: true,
         };
         if (category && category !== 'All') {
-          productFilter.categoryName = { $regex: new RegExp(category, 'i') };
+          productFilter.categoryName = { $regex: new RegExp(escapeRegex(category.trim()), 'i') };
         }
 
         const products = await Product.find(productFilter).sort({ inStock: -1, price: 1 });
@@ -171,14 +176,18 @@ router.get('/vendors', async (req, res) => {
       })
     );
 
-    if (customerCoords) {
-      vendorListWithProducts.sort((a, b) => {
+    vendorListWithProducts.sort((a, b) => {
+      const aHas = a.productsCount > 0 ? 0 : 1;
+      const bHas = b.productsCount > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      if (customerCoords) {
         if (a.distanceKm == null && b.distanceKm == null) return 0;
         if (a.distanceKm == null) return 1;
         if (b.distanceKm == null) return -1;
         return a.distanceKm - b.distanceKm;
-      });
-    }
+      }
+      return 0;
+    });
 
     return res.status(200).json({
       success: true,
@@ -273,11 +282,11 @@ router.get('/products', async (req, res) => {
     };
 
     if (category && category !== 'All') {
-      productFilter.categoryName = { $regex: new RegExp(category, 'i') };
+      productFilter.categoryName = { $regex: new RegExp(escapeRegex(category.trim()), 'i') };
     }
 
     if (search && typeof search === 'string' && search.trim() !== '') {
-      const rx = new RegExp(search.trim(), 'i');
+      const rx = new RegExp(escapeRegex(search.trim()), 'i');
       productFilter.$or = [
         { name: rx },
         { brandName: rx },
