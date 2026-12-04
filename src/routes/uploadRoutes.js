@@ -5,6 +5,24 @@ const fs = require('fs');
 const upload = require('../middleware/uploadMiddleware');
 const MediaFile = require('../models/MediaFile');
 
+const MIME_BY_EXT = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+};
+
+const resolveUploadMime = (file) => {
+  const ext = path.extname(String(file?.originalname || file?.filename || '')).toLowerCase();
+  if (file?.mimetype && file.mimetype !== 'application/octet-stream') {
+    return file.mimetype;
+  }
+  return MIME_BY_EXT[ext] || 'image/jpeg';
+};
+
 // @route   POST /api/upload/single
 // @desc    Upload a single document/image and persist to both Disk and MongoDB Atlas
 // @access  Public
@@ -19,6 +37,7 @@ router.post('/single', upload.single('file'), async (req, res) => {
 
     const appType = req.body.appType || req.query.appType || 'vendor';
     const category = req.body.category || req.query.category || req.file.fieldname || 'documents';
+    const resolvedMime = resolveUploadMime(req.file);
 
     // Construct relative URL for storage and client access
     const relativePath = `/uploads/${appType}/${category}/${req.file.filename}`.replace(/\\/g, '/');
@@ -37,7 +56,7 @@ router.post('/single', upload.single('file'), async (req, res) => {
             url: relativePath,
             filename: req.file.filename,
             originalName: req.file.originalname,
-            mimetype: req.file.mimetype || 'image/jpeg',
+            mimetype: resolvedMime,
             size: req.file.size || fileBuffer.length,
             data: fileBuffer,
             appType,
@@ -56,7 +75,7 @@ router.post('/single', upload.single('file'), async (req, res) => {
       file: {
         filename: req.file.filename,
         originalName: req.file.originalname,
-        mimetype: req.file.mimetype,
+        mimetype: resolvedMime,
         size: req.file.size,
         url: relativePath,
         category,
@@ -92,6 +111,7 @@ router.post('/multiple', upload.array('files', 10), async (req, res) => {
 
     for (const file of req.files) {
       const relativePath = `/uploads/${appType}/${category}/${file.filename}`.replace(/\\/g, '/');
+      const resolvedMime = resolveUploadMime(file);
       
       try {
         let fileBuffer = file.buffer;
@@ -106,7 +126,7 @@ router.post('/multiple', upload.array('files', 10), async (req, res) => {
               url: relativePath,
               filename: file.filename,
               originalName: file.originalname,
-              mimetype: file.mimetype || 'image/jpeg',
+              mimetype: resolvedMime,
               size: file.size || fileBuffer.length,
               data: fileBuffer,
               appType,
@@ -122,7 +142,7 @@ router.post('/multiple', upload.array('files', 10), async (req, res) => {
       uploadedFiles.push({
         filename: file.filename,
         originalName: file.originalname,
-        mimetype: file.mimetype,
+        mimetype: resolvedMime,
         size: file.size,
         url: relativePath,
       });

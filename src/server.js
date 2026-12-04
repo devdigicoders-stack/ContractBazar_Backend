@@ -21,9 +21,65 @@ app.use(cors({
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Serve uploaded media files publicly (App-wise & Category-wise)
+const MIME_BY_EXT = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+};
+
+const detectUploadMimeType = (filePathOrUrl, storedMime, buffer) => {
+  const cleanPath = String(filePathOrUrl || '').split('?')[0];
+  const ext = path.extname(cleanPath).toLowerCase();
+  if (MIME_BY_EXT[ext]) {
+    if (!storedMime || storedMime === 'application/octet-stream') {
+      return MIME_BY_EXT[ext];
+    }
+    return storedMime;
+  }
+  if (storedMime && storedMime !== 'application/octet-stream') {
+    return storedMime;
+  }
+  if (Buffer.isBuffer(buffer) && buffer.length >= 4) {
+    if (buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46) {
+      return 'application/pdf';
+    }
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return 'image/png';
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.length >= 12 && buffer.toString('ascii', 8, 12) === 'WEBP') {
+      return 'image/webp';
+    }
+  }
+  return 'image/jpeg';
+};
+
+// Serve uploaded media files publicly (App-wise & Category-wise) inline for viewing
+app.use('/uploads', (req, res, next) => {
+  const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+  res.setHeader('Content-Disposition', disposition);
+  next();
+});
+
 // 1. First check local disk:
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use(
+  '/uploads',
+  express.static(path.join(__dirname, '../uploads'), {
+    setHeaders: (res, filePath) => {
+      const ext = path.extname(filePath).toLowerCase();
+      if (MIME_BY_EXT[ext]) {
+        res.setHeader('Content-Type', MIME_BY_EXT[ext]);
+      }
+      res.setHeader('Cache-Control', 'public, max-age=31536000');
+    },
+  })
+);
 
 // 2. If not on local disk (e.g. after Render restart/container redeploy), fallback to MongoDB Atlas MediaFile:
 const MediaFile = require('./models/MediaFile');
@@ -32,7 +88,13 @@ app.get(/^\/uploads\/(.+)/, async (req, res, next) => {
     const requestUrl = req.originalUrl.split('?')[0];
     const media = await MediaFile.findOne({ url: requestUrl });
     if (media && media.data) {
-      res.setHeader('Content-Type', media.mimetype || 'image/jpeg');
+      const contentType = detectUploadMimeType(
+        media.filename || requestUrl,
+        media.mimetype,
+        media.data
+      );
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', req.query.download === '1' ? 'attachment' : 'inline');
       res.setHeader('Cache-Control', 'public, max-age=31536000');
       return res.send(media.data);
     }

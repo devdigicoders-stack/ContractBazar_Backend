@@ -413,27 +413,150 @@ const deleteVendor = async (req, res) => {
 // ==========================================
 // ORDERS CONTROLLERS
 // ==========================================
+const CANONICAL_ORDER_STATUSES = [
+  'Order Placed',
+  'Order Confirmed',
+  'Processing',
+  'Packed',
+  'Picked Up',
+  'In Transit',
+  'Out for Delivery',
+  'Delivered',
+  'Cancelled',
+];
+
+const ORDER_STATUS_META = {
+  'Order Placed': {
+    internalStatus: 'New Order Received',
+    title: 'Order Placed',
+    description: 'Order has been placed successfully.',
+  },
+  Pending: {
+    internalStatus: 'Pending',
+    title: 'Pending',
+    description: 'Order is pending confirmation.',
+  },
+  'Order Confirmed': {
+    internalStatus: 'Order Accepted',
+    title: 'Order Confirmed',
+    description: 'Order has been confirmed.',
+  },
+  Confirmed: {
+    internalStatus: 'Order Accepted',
+    title: 'Order Confirmed',
+    description: 'Order has been confirmed.',
+  },
+  Processing: {
+    internalStatus: 'Processing',
+    title: 'Seller Processing',
+    description: 'Order is currently being prepared.',
+  },
+  Packed: {
+    internalStatus: 'Packed',
+    title: 'Packed',
+    description: 'Materials are packed and ready for pickup.',
+  },
+  'Picked Up': {
+    internalStatus: 'Order Picked Up',
+    title: 'Picked Up',
+    description: 'Delivery partner has collected the order.',
+  },
+  'In Transit': {
+    internalStatus: 'Handed Over to Delivery Boy',
+    title: 'In Transit',
+    description: 'Order is in transit to the delivery site.',
+  },
+  Dispatched: {
+    internalStatus: 'Handed Over to Delivery Boy',
+    title: 'Dispatched',
+    description: 'Order has been dispatched for delivery.',
+  },
+  'Out for Delivery': {
+    internalStatus: 'Out for Delivery',
+    title: 'Out for Delivery',
+    description: 'Order is out for delivery to your site.',
+  },
+  Delivered: {
+    internalStatus: 'Delivered',
+    title: 'Delivered',
+    description: 'Order marked as delivered.',
+  },
+  Cancelled: {
+    internalStatus: 'Cancelled',
+    title: 'Order Cancelled',
+    description: 'Order has been cancelled.',
+  },
+};
+
 const getOrders = async (req, res) => {
   try {
     const { status, search } = req.query;
-    const filter = {};
-
-    if (status && status !== 'All') {
-      filter.status = status;
-    }
+    const searchFilter = {};
 
     if (search && search.trim() !== '') {
       const q = search.trim();
-      filter.$or = [
+      searchFilter.$or = [
         { orderId: { $regex: q, $options: 'i' } },
         { customer: { $regex: q, $options: 'i' } },
         { vendor: { $regex: q, $options: 'i' } },
         { customerPhone: { $regex: q, $options: 'i' } },
+        { status: { $regex: q, $options: 'i' } },
       ];
     }
 
-    const orders = await Order.find(filter).sort({ createdAt: -1 }).lean();
-    return res.status(200).json({ success: true, count: orders.length, orders });
+    const filter = { ...searchFilter };
+    if (status && status !== 'All') {
+      filter.status = status;
+    }
+
+    const [orders, groupedStatusCounts] = await Promise.all([
+      Order.find(filter).sort({ createdAt: -1 }).lean(),
+      Order.aggregate([
+        { $match: searchFilter },
+        {
+          $group: {
+            _id: { $ifNull: ['$status', 'Pending'] },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+    ]);
+
+    const countMap = new Map();
+    let totalCount = 0;
+    for (const row of groupedStatusCounts) {
+      const key = String(row._id || '').trim() || 'Pending';
+      const cnt = Number(row.count) || 0;
+      countMap.set(key, (countMap.get(key) || 0) + cnt);
+      totalCount += cnt;
+    }
+
+    const seenStatuses = new Set();
+    const availableStatuses = [];
+    for (const st of CANONICAL_ORDER_STATUSES) {
+      seenStatuses.add(st);
+      availableStatuses.push({
+        status: st,
+        count: countMap.get(st) || 0,
+      });
+    }
+    for (const [st, cnt] of countMap.entries()) {
+      if (!seenStatuses.has(st) && cnt > 0) {
+        seenStatuses.add(st);
+        availableStatuses.push({ status: st, count: cnt });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      count: orders.length,
+      orders,
+      statusSummary: {
+        totalCount,
+        availableStatuses,
+        editableStatuses: CANONICAL_ORDER_STATUSES,
+      },
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -442,22 +565,110 @@ const getOrders = async (req, res) => {
 const updateOrderStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, driver } = req.body;
+    const { status, driver, driverPhone, vehicleNumber, reason } = req.body;
 
     const order = await Order.findById(id);
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    if (status) {
-      order.status = status;
-    }
+    const prevStatus = order.status;
 
     if (driver !== undefined) {
-      order.driver = driver;
+      order.driver = String(driver || '').trim() || 'Not Assigned';
+    }
+    if (driverPhone !== undefined) {
+      order.driverPhone = String(driverPhone || '').trim();
+    }
+    if (vehicleNumber !== undefined) {
+      order.vehicleNumber = String(vehicleNumber || '').trim();
+    }
+
+    if (status && String(status).trim() !== '') {
+      const nextStatus = String(status).trim();
+      const meta = ORDER_STATUS_META[nextStatus] || {
+        internalStatus: nextStatus,
+        title: nextStatus,
+        description: `Order status updated to ${nextStatus} by Admin.`,
+      };
+
+      order.status = nextStatus;
+      order.internalStatus = meta.internalStatus;
+
+      if (nextStatus === 'Delivered') {
+        const finalOrderTotal = Number(order.grandTotal ?? order.totalAmount ?? 0);
+        order.deliveredAt = order.deliveredAt || new Date();
+        order.paymentStatus = 'Completed';
+        order.advancePaid = finalOrderTotal;
+        order.balanceAmount = 0;
+      } else if (nextStatus === 'Cancelled' && prevStatus !== 'Cancelled') {
+        order.cancelledBy = 'Admin';
+        order.cancellationReason =
+          String(reason || '').trim() || order.cancellationReason || 'Cancelled by Admin';
+        if (Array.isArray(order.cartItems) && order.cartItems.length > 0) {
+          for (const ci of order.cartItems) {
+            if (ci.productId && ci.quantity > 0) {
+              try {
+                await Product.findByIdAndUpdate(ci.productId, {
+                  $inc: { availableStock: Number(ci.quantity) },
+                  $set: { inStock: true },
+                });
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      if (prevStatus !== nextStatus) {
+        if (!Array.isArray(order.timeline)) order.timeline = [];
+        order.timeline.push({
+          status: nextStatus,
+          title: meta.title,
+          description:
+            nextStatus === 'Cancelled' && order.cancellationReason
+              ? order.cancellationReason
+              : `${meta.description} (Updated by Admin)`,
+          time: new Date(),
+        });
+      }
     }
 
     await order.save();
+
+    if (status && prevStatus !== order.status && (order.customerId || order.customerPhone)) {
+      try {
+        await Notification.create({
+          recipientRole: 'customer',
+          recipientId: order.customerId || undefined,
+          recipientPhone: String(order.customerPhone || '').trim().slice(-10),
+          title: `Order #${order.orderId}: ${order.status}`,
+          body: `Aapke order (#${order.orderId}) ka status ab "${order.status}" hai.`,
+          type: 'ORDER_STATUS_UPDATED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            status: order.status,
+          },
+        });
+        if (order.customerId) {
+          const custDoc = await Customer.findById(order.customerId).select('fcmToken').lean();
+          if (custDoc && custDoc.fcmToken) {
+            sendPushNotification({
+              tokens: custDoc.fcmToken,
+              title: `Order #${order.orderId}: ${order.status}`,
+              body: `Aapke order (#${order.orderId}) ka status ab "${order.status}" hai.`,
+              data: {
+                orderId: order.orderId,
+                status: order.status,
+                type: 'ORDER_STATUS_UPDATED',
+              },
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
     return res.status(200).json({
       success: true,
       message: `Order status updated to ${order.status}`,
@@ -556,14 +767,20 @@ const getRevenueCommissionStats = async (req, res) => {
     }
     startDate.setHours(0, 0, 0, 0);
 
+    const dateMatch = timeRange === 'all' ? {} : { createdAt: { $gte: startDate } };
+
     const [
       overallTotals,
-      commissionByCategory,
+      matchingOrders,
       commissionByVendor,
       recentCommissionOrders,
+      allCategories,
+      allProducts,
+      allVendors,
     ] = await Promise.all([
       // Overall Financials
       Order.aggregate([
+        { $match: dateMatch },
         {
           $group: {
             _id: null,
@@ -578,21 +795,14 @@ const getRevenueCommissionStats = async (req, res) => {
         },
       ]),
 
-      // Commission Breakdown by Material/Category
-      Order.aggregate([
-        {
-          $group: {
-            _id: { $ifNull: ['$category', 'Other Materials'] },
-            totalSales: { $sum: '$totalAmount' },
-            totalCommission: { $sum: '$adminCommission' },
-            ordersCount: { $sum: 1 },
-          },
-        },
-        { $sort: { totalCommission: -1 } },
-      ]),
+      // Orders for dynamic category-wise commission resolution
+      Order.find(dateMatch)
+        .select('vendor vendorId category items cartItems totalAmount adminCommission')
+        .lean(),
 
       // Top Earning Vendors
       Order.aggregate([
+        { $match: dateMatch },
         {
           $group: {
             _id: '$vendor',
@@ -606,12 +816,169 @@ const getRevenueCommissionStats = async (req, res) => {
       ]),
 
       // Recent 20 Financial Transactions from Orders
-      Order.find()
+      Order.find(dateMatch)
         .sort({ createdAt: -1 })
         .limit(20)
         .select('orderId customer vendor category items totalAmount deliveryCharge adminCommission paymentMode status createdAt')
         .lean(),
+
+      Category.find().select('_id name').lean(),
+      Product.find().select('_id name categoryName').lean(),
+      Vendor.find().select('_id businessName businessCategories').lean(),
     ]);
+
+    const categoryById = new Map();
+    const categoryByLowerName = new Map();
+    for (const cat of allCategories) {
+      if (cat?.name) {
+        const cleanName = cat.name.trim();
+        categoryById.set(String(cat._id), cleanName);
+        categoryByLowerName.set(cleanName.toLowerCase(), cleanName);
+      }
+    }
+
+    const productCategoryById = new Map();
+    const productCategoryByLowerName = new Map();
+    for (const prod of allProducts) {
+      if (prod?.categoryName) {
+        productCategoryById.set(String(prod._id), prod.categoryName);
+        if (prod.name) {
+          productCategoryByLowerName.set(prod.name.trim().toLowerCase(), prod.categoryName);
+        }
+      }
+    }
+
+    const vendorById = new Map();
+    const vendorByLowerName = new Map();
+    for (const v of allVendors) {
+      vendorById.set(String(v._id), v);
+      if (v.businessName) {
+        vendorByLowerName.set(v.businessName.trim().toLowerCase(), v);
+      }
+    }
+
+    const sortedCategoryNames = Array.from(categoryByLowerName.values()).sort(
+      (a, b) => b.length - a.length
+    );
+
+    const resolveCategoryLabel = (rawValue) => {
+      if (rawValue == null) return '';
+      const trimmed = String(rawValue).trim();
+      if (!trimmed || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'undefined') {
+        return '';
+      }
+      if (categoryById.has(trimmed)) {
+        return categoryById.get(trimmed);
+      }
+      // Never expose unresolved MongoDB ObjectIds in category labels
+      if (/^[a-f0-9]{24}$/i.test(trimmed)) {
+        return '';
+      }
+      if (categoryByLowerName.has(trimmed.toLowerCase())) {
+        return categoryByLowerName.get(trimmed.toLowerCase());
+      }
+      return trimmed;
+    };
+
+    const resolveVendorCategory = (order) => {
+      const v =
+        (order.vendorId && vendorById.get(String(order.vendorId))) ||
+        (order.vendor && vendorByLowerName.get(String(order.vendor).trim().toLowerCase()));
+      if (!v || !Array.isArray(v.businessCategories)) return '';
+      for (const rawCat of v.businessCategories) {
+        const resolved = resolveCategoryLabel(rawCat);
+        if (resolved) return resolved;
+      }
+      return '';
+    };
+
+    const matchCategoryFromText = (text) => {
+      if (!text) return '';
+      const lowerText = String(text).toLowerCase();
+      for (const catName of sortedCategoryNames) {
+        if (lowerText.includes(catName.toLowerCase())) {
+          return catName;
+        }
+      }
+      return '';
+    };
+
+    const categoryMap = new Map();
+    const addCategoryStat = (catName, salesDelta, commissionDelta, countedOrders) => {
+      const key = catName || 'Other Materials';
+      if (!categoryMap.has(key)) {
+        categoryMap.set(key, {
+          _id: key,
+          totalSales: 0,
+          totalCommission: 0,
+          ordersCount: 0,
+        });
+      }
+      const entry = categoryMap.get(key);
+      entry.totalSales += salesDelta;
+      entry.totalCommission += commissionDelta;
+      if (!countedOrders.has(key)) {
+        entry.ordersCount += 1;
+        countedOrders.add(key);
+      }
+    };
+
+    for (const order of matchingOrders) {
+      const orderTotal = Number(order.totalAmount) || 0;
+      const orderCommission = Number(order.adminCommission) || 0;
+      const countedOrders = new Set();
+
+      const orderLevelCategory =
+        resolveCategoryLabel(order.category) ||
+        resolveVendorCategory(order) ||
+        matchCategoryFromText(order.items);
+
+      if (Array.isArray(order.cartItems) && order.cartItems.length > 0) {
+        const resolvedItems = order.cartItems.map((ci) => {
+          const itemCat =
+            resolveCategoryLabel(ci.categoryName) ||
+            (ci.productId && resolveCategoryLabel(productCategoryById.get(String(ci.productId)))) ||
+            (ci.name && resolveCategoryLabel(productCategoryByLowerName.get(String(ci.name).trim().toLowerCase()))) ||
+            matchCategoryFromText(ci.name) ||
+            orderLevelCategory ||
+            'Other Materials';
+          const lineValue = Math.max(0, (Number(ci.price) || 0) * (Number(ci.quantity) || 1));
+          return { itemCat, lineValue };
+        });
+
+        const distinctCategories = new Set(resolvedItems.map((r) => r.itemCat));
+        if (distinctCategories.size === 1) {
+          addCategoryStat(resolvedItems[0].itemCat, orderTotal, orderCommission, countedOrders);
+        } else {
+          const totalLineValue = resolvedItems.reduce((sum, r) => sum + r.lineValue, 0);
+          let allocatedSales = 0;
+          let allocatedCommission = 0;
+
+          resolvedItems.forEach((r, idx) => {
+            const isLast = idx === resolvedItems.length - 1;
+            const share = totalLineValue > 0 ? r.lineValue / totalLineValue : 1 / resolvedItems.length;
+            const salesPart = isLast ? orderTotal - allocatedSales : Math.round(orderTotal * share);
+            const commPart = isLast
+              ? orderCommission - allocatedCommission
+              : Math.round(orderCommission * share);
+            allocatedSales += salesPart;
+            allocatedCommission += commPart;
+            addCategoryStat(r.itemCat, salesPart, commPart, countedOrders);
+          });
+        }
+      } else {
+        addCategoryStat(
+          orderLevelCategory || 'Other Materials',
+          orderTotal,
+          orderCommission,
+          countedOrders
+        );
+      }
+    }
+
+    const commissionByCategory = Array.from(categoryMap.values()).sort(
+      (a, b) => b.totalCommission - a.totalCommission || b.totalSales - a.totalSales
+    );
 
     const totals = overallTotals[0] || {
       totalGrossSales: 0,

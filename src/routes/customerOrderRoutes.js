@@ -143,26 +143,38 @@ router.post('/place', protectCustomer, async (req, res) => {
       for (const ci of cartItems) {
         const qty = Number(ci.quantity) || 1;
         const pid = ci.productId && mongoose.Types.ObjectId.isValid(ci.productId) ? ci.productId : null;
+        let resolvedItemCat = ci.categoryName || '';
+        if (pid) {
+          try {
+            const prod = await Product.findById(pid);
+            if (prod) {
+              if (!resolvedItemCat && prod.categoryName) {
+                resolvedItemCat = prod.categoryName;
+              }
+              if (qty > 0 && prod.availableStock != null) {
+                const nextStock = Math.max(0, Number(prod.availableStock) - qty);
+                prod.availableStock = nextStock;
+                if (nextStock <= 0) prod.inStock = false;
+                await prod.save();
+              }
+            }
+          } catch (_) {}
+        }
         cleanCartItems.push({
           productId: pid,
           name: ci.name || '',
-          categoryName: ci.categoryName || '',
+          categoryName: resolvedItemCat,
           unit: ci.unit || '',
           price: Number(ci.price) || 0,
           quantity: qty,
         });
-        if (pid && qty > 0) {
-          try {
-            const prod = await Product.findById(pid);
-            if (prod && prod.availableStock != null) {
-              const nextStock = Math.max(0, Number(prod.availableStock) - qty);
-              prod.availableStock = nextStock;
-              if (nextStock <= 0) prod.inStock = false;
-              await prod.save();
-            }
-          } catch (_) {}
-        }
       }
+    }
+
+    // Resolve human-readable Category name (handles category ObjectIds and empty fallbacks)
+    let resolvedCategory = String(category || '').trim();
+    if (!resolvedCategory) {
+      resolvedCategory = cleanCartItems.find((i) => i.categoryName)?.categoryName || '';
     }
 
     // Dynamic Commission Calculation:
@@ -177,17 +189,36 @@ router.post('/place', protectCustomer, async (req, res) => {
     let isPercentage = true;
 
     try {
-      if (category) {
-        const safeCat = String(category).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      let matchedCategoryDoc = null;
+      if (resolvedCategory) {
+        const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const catConditions = [{ name: new RegExp(`^${safeCat}$`, 'i') }];
-        if (mongoose.Types.ObjectId.isValid(category)) {
-          catConditions.unshift({ _id: category });
+        if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
+          catConditions.unshift({ _id: resolvedCategory });
         }
-        const cat = await Category.findOne({ $or: catConditions });
-        if (cat && cat.commissionRate != null) {
-          commissionRate = Number(cat.commissionRate);
-          isPercentage = cat.commissionType !== 'fixed';
+        matchedCategoryDoc = await Category.findOne({ $or: catConditions });
+      } else if (verifiedVendorId) {
+        const vendorDoc = await Vendor.findById(verifiedVendorId).select('businessCategories').lean();
+        const firstVendorCat = vendorDoc?.businessCategories?.[0];
+        if (firstVendorCat) {
+          if (/^[a-f0-9]{24}$/i.test(String(firstVendorCat))) {
+            matchedCategoryDoc = await Category.findById(firstVendorCat);
+          } else {
+            resolvedCategory = String(firstVendorCat).trim();
+            const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            matchedCategoryDoc = await Category.findOne({ name: new RegExp(`^${safeCat}$`, 'i') });
+          }
         }
+      }
+
+      if (matchedCategoryDoc) {
+        resolvedCategory = matchedCategoryDoc.name || resolvedCategory;
+        if (matchedCategoryDoc.commissionRate != null) {
+          commissionRate = Number(matchedCategoryDoc.commissionRate);
+          isPercentage = matchedCategoryDoc.commissionType !== 'fixed';
+        }
+      } else if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
+        resolvedCategory = cleanCartItems.find((i) => i.categoryName && !/^[a-f0-9]{24}$/i.test(i.categoryName))?.categoryName || '';
       }
 
       if (commissionRate === 5) {
@@ -217,7 +248,7 @@ router.post('/place', protectCustomer, async (req, res) => {
       customerId: req.customer._id,
       vendor: vendorName,
       vendorId: verifiedVendorId,
-      category: category || '',
+      category: resolvedCategory || '',
       items,
       cartItems: cleanCartItems,
       totalAmount: parsedTotal,
