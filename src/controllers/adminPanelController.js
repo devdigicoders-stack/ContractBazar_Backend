@@ -204,9 +204,17 @@ const {
 // ==========================================
 // VENDORS CONTROLLERS
 // ==========================================
+const getRatingQualityLabel = (rating, totalReviews = 0) => {
+  const num = Number(rating) || 0;
+  if (num <= 0 && Number(totalReviews) === 0) return 'Unrated';
+  if (num < 3) return 'Poor';
+  if (num < 4) return 'Average';
+  return 'Good';
+};
+
 const getVendors = async (req, res) => {
   try {
-    const { status, category, search } = req.query;
+    const { status, category, search, ratingQuality } = req.query;
     const filter = {};
 
     if (status && status !== 'All') {
@@ -237,8 +245,76 @@ const getVendors = async (req, res) => {
       }
     }
 
-    const vendors = await Vendor.find(filter).sort({ createdAt: -1 }).lean();
-    return res.status(200).json({ success: true, count: vendors.length, vendors });
+    const [vendors, reviewedOrders] = await Promise.all([
+      Vendor.find(filter).sort({ createdAt: -1 }).lean(),
+      Order.find({ customerRating: { $gte: 1 } })
+        .sort({ reviewedAt: -1, createdAt: -1 })
+        .select('orderId vendorId vendor customer customerPhone items customerRating customerReview reviewedAt createdAt')
+        .lean(),
+    ]);
+
+    const reviewsByVendorId = new Map();
+    const reviewsByVendorName = new Map();
+    for (const rev of reviewedOrders) {
+      const reviewEntry = {
+        orderId: rev.orderId,
+        customer: rev.customer || 'Customer',
+        customerPhone: rev.customerPhone || '',
+        items: rev.items || '',
+        rating: Number(rev.customerRating) || 0,
+        review: rev.customerReview || '',
+        reviewedAt: rev.reviewedAt || rev.createdAt,
+      };
+      if (rev.vendorId) {
+        const vid = String(rev.vendorId);
+        if (!reviewsByVendorId.has(vid)) reviewsByVendorId.set(vid, []);
+        reviewsByVendorId.get(vid).push(reviewEntry);
+      }
+      if (rev.vendor) {
+        const vname = String(rev.vendor).trim().toLowerCase();
+        if (!reviewsByVendorName.has(vname)) reviewsByVendorName.set(vname, []);
+        reviewsByVendorName.get(vname).push(reviewEntry);
+      }
+    }
+
+    let enrichedVendors = vendors.map((v) => {
+      const idReviews = reviewsByVendorId.get(String(v._id)) || [];
+      const nameReviews = v.businessName
+        ? reviewsByVendorName.get(String(v.businessName).trim().toLowerCase()) || []
+        : [];
+      const seenOrders = new Set();
+      const combinedReviews = [];
+      for (const r of [...idReviews, ...nameReviews]) {
+        if (!seenOrders.has(r.orderId)) {
+          seenOrders.add(r.orderId);
+          combinedReviews.push(r);
+        }
+      }
+      combinedReviews.sort((a, b) => new Date(b.reviewedAt) - new Date(a.reviewedAt));
+
+      const effectiveTotalReviews = combinedReviews.length > 0 ? combinedReviews.length : Number(v.totalReviews || 0);
+      const effectiveRating =
+        combinedReviews.length > 0
+          ? Math.round((combinedReviews.reduce((s, r) => s + r.rating, 0) / combinedReviews.length) * 10) / 10
+          : Number(v.rating ?? 0);
+      const quality = getRatingQualityLabel(effectiveRating, effectiveTotalReviews);
+      const poorReviewsCount = combinedReviews.filter((r) => r.rating <= 2).length;
+
+      return {
+        ...v,
+        rating: effectiveRating,
+        totalReviews: effectiveTotalReviews,
+        ratingQuality: quality,
+        poorReviewsCount,
+        recentReviews: combinedReviews.slice(0, 15),
+      };
+    });
+
+    if (ratingQuality && ratingQuality !== 'All') {
+      enrichedVendors = enrichedVendors.filter((v) => v.ratingQuality === ratingQuality);
+    }
+
+    return res.status(200).json({ success: true, count: enrichedVendors.length, vendors: enrichedVendors });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -247,7 +323,7 @@ const getVendors = async (req, res) => {
 const updateVendorStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, rejectionReason, freeDeliveryKm, perKmCharge, customCommissions } = req.body;
+    const { status, rejectionReason, freeDeliveryKm, perKmCharge, customCommissions, rating } = req.body;
 
     const vendor = await Vendor.findById(id);
     if (!vendor) {
@@ -269,20 +345,29 @@ const updateVendorStatus = async (req, res) => {
     if (freeDeliveryKm !== undefined) vendor.freeDeliveryKm = Number(freeDeliveryKm);
     if (perKmCharge !== undefined) vendor.perKmCharge = Number(perKmCharge);
     if (customCommissions !== undefined) vendor.customCommissions = customCommissions;
+    if (rating !== undefined && rating !== '' && !isNaN(rating)) {
+      vendor.rating = Math.min(5, Math.max(1, Number(rating)));
+    }
 
     await vendor.save();
 
     // Persist in-app notification & trigger FCM push to Vendor on status changes
-    if (status === 'Approved' || status === 'Rejected' || status === 'Resubmit') {
+    if (status === 'Approved' || status === 'Rejected' || status === 'Resubmit' || status === 'Blocked') {
       const notifTitle =
         status === 'Approved'
           ? '🎉 Account Approved!'
+          : status === 'Blocked'
+          ? '⛔ Account Temporarily Blocked'
           : status === 'Rejected'
           ? '⚠️ Account Application Rejected'
           : '📝 Document Resubmission Requested';
       const notifBody =
         status === 'Approved'
           ? 'Admin dwara aapka Vendor account verify aur approve kar diya gaya hai. Ab aap orders lena shuru kar sakte hain!'
+          : status === 'Blocked'
+          ? (rejectionReason
+              ? `Aapka store block kiya gaya hai: ${rejectionReason}`
+              : 'Quality/rating complaints ke karan aapka store temporarily block kiya gaya hai.')
           : status === 'Rejected'
           ? (rejectionReason
               ? `Aapka account reject ho gaya hai: ${rejectionReason}`
@@ -345,6 +430,7 @@ const createVendor = async (req, res) => {
       freeDeliveryKm,
       perKmCharge,
       status,
+      rating,
     } = req.body;
 
     if (!ownerFullName || !mobileNumber || !businessName) {
@@ -361,6 +447,11 @@ const createVendor = async (req, res) => {
         message: `Vendor with mobile number ${mobileNumber} already exists`,
       });
     }
+
+    const initialRating =
+      rating !== undefined && rating !== null && rating !== '' && !isNaN(rating)
+        ? Math.min(5, Math.max(1, Number(rating)))
+        : 4;
 
     const newVendor = await Vendor.create({
       ownerFullName,
@@ -390,6 +481,8 @@ const createVendor = async (req, res) => {
       freeDeliveryKm: freeDeliveryKm ? Number(freeDeliveryKm) : 5,
       perKmCharge: perKmCharge ? Number(perKmCharge) : 15,
       status: status || 'Pending',
+      rating: initialRating,
+      totalReviews: 0,
     });
 
     return res.status(201).json({
@@ -1336,6 +1429,33 @@ const getVendorDetail360 = async (req, res) => {
 
     const vendorNetPayout = totalGrossRevenue - totalAdminCommission;
 
+    const reviews = orders
+      .filter((o) => Number(o.customerRating) >= 1)
+      .map((o) => ({
+        orderId: o.orderId,
+        customer: o.customer || 'Customer',
+        customerPhone: o.customerPhone || '',
+        items: o.items || '',
+        rating: Number(o.customerRating),
+        review: o.customerReview || '',
+        reviewedAt: o.reviewedAt || o.createdAt,
+      }))
+      .sort((a, b) => new Date(b.reviewedAt) - new Date(a.reviewedAt));
+
+    const effectiveTotalReviews = reviews.length > 0 ? reviews.length : Number(vendor.totalReviews || 0);
+    const effectiveRating =
+      reviews.length > 0
+        ? Math.round((reviews.reduce((s, r) => s + r.rating, 0) / reviews.length) * 10) / 10
+        : Number(vendor.rating ?? 4);
+    const ratingSummary = {
+      rating: effectiveRating,
+      totalReviews: effectiveTotalReviews,
+      ratingQuality: getRatingQualityLabel(effectiveRating, effectiveTotalReviews),
+      poorCount: reviews.filter((r) => r.rating <= 2).length,
+      averageCount: reviews.filter((r) => r.rating === 3).length,
+      goodCount: reviews.filter((r) => r.rating >= 4).length,
+    };
+
     return res.status(200).json({
       success: true,
       vendor,
@@ -1352,6 +1472,8 @@ const getVendorDetail360 = async (req, res) => {
         totalAdminCommission,
         vendorNetPayout,
       },
+      ratingSummary,
+      reviews,
       products,
       orders,
       drivers,

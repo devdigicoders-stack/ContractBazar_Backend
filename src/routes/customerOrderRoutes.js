@@ -1150,17 +1150,57 @@ router.post('/:id/review', protectCustomer, async (req, res) => {
     await order.save();
 
     // Recalculate vendor aggregate rating dynamically
-    if (order.vendorId) {
+    let targetVendorId = order.vendorId;
+    if (!targetVendorId && order.vendor) {
+      const matchedVendor = await Vendor.findOne({ businessName: order.vendor }).select('_id').lean();
+      if (matchedVendor?._id) {
+        targetVendorId = matchedVendor._id;
+        order.vendorId = targetVendorId;
+        await order.save();
+      }
+    }
+
+    if (targetVendorId) {
+      const vendorDoc = await Vendor.findById(targetVendorId).select('businessName mobileNumber').lean();
+      const vendorOrdersMatch = vendorDoc?.businessName
+        ? {
+            $or: [
+              { vendorId: targetVendorId },
+              { vendor: vendorDoc.businessName },
+            ],
+            customerRating: { $gte: 1 },
+          }
+        : { vendorId: targetVendorId, customerRating: { $gte: 1 } };
+
       const agg = await Order.aggregate([
-        { $match: { vendorId: order.vendorId, customerRating: { $gte: 1 } } },
-        { $group: { _id: '$vendorId', avgRating: { $avg: '$customerRating' }, total: { $sum: 1 } } },
+        { $match: vendorOrdersMatch },
+        { $group: { _id: null, avgRating: { $avg: '$customerRating' }, total: { $sum: 1 } } },
       ]);
+
       if (agg.length > 0) {
-        await Vendor.findByIdAndUpdate(order.vendorId, {
+        await Vendor.findByIdAndUpdate(targetVendorId, {
           rating: Math.round(agg[0].avgRating * 10) / 10,
           totalReviews: agg[0].total,
         });
       }
+
+      // Notify vendor about customer rating/review
+      try {
+        await Notification.create({
+          recipientRole: 'vendor',
+          recipientId: targetVendorId,
+          recipientPhone: vendorDoc?.mobileNumber || '',
+          title: numRating <= 2 ? `⚠️ Poor Customer Rating (${numRating}★)` : `⭐ New Customer Rating (${numRating}★)`,
+          body: `${order.customer} rated Order #${order.orderId} ${numRating}/5${order.customerReview ? `: "${order.customerReview}"` : '.'}`,
+          type: 'ORDER_REVIEWED',
+          orderId: order.orderId,
+          data: {
+            orderMongoId: order._id.toString(),
+            orderId: order.orderId,
+            rating: String(numRating),
+          },
+        });
+      } catch (_) {}
     }
 
     return res.status(200).json({
