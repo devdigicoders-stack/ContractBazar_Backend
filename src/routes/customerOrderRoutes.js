@@ -14,6 +14,7 @@ const Notification = require('../models/Notification');
 const { protectCustomer } = require('../middleware/authMiddleware');
 const { sendPushNotification } = require('../services/notificationService');
 const { buildInvoiceData, generateInvoicePdfBuffer } = require('../services/invoiceService');
+const { calculateOrderCommission, ensureCommissionPolicySynced } = require('../utils/commissionHelper');
 
 // Initialize Razorpay client with User's credentials
 const razorpay = new Razorpay({
@@ -212,71 +213,6 @@ router.post('/place', protectCustomer, async (req, res) => {
       }
     }
 
-    // Resolve human-readable Category name (handles category ObjectIds and empty fallbacks)
-    let resolvedCategory = String(category || '').trim();
-    if (!resolvedCategory) {
-      resolvedCategory = cleanCartItems.find((i) => i.categoryName)?.categoryName || '';
-    }
-
-    // Dynamic Commission Calculation:
-    // 1. Check if Category has a specific commission rate configured
-    // 2. Otherwise check Global SystemSettings default commission rate
-    // 3. Fallback to 5% default
-    let calculatedCommission = 0;
-    const materialCost = Number(totalAmount) - (Number(deliveryCharge) || 0);
-    const baseAmountForCommission = materialCost > 0 ? materialCost : Number(totalAmount);
-
-    let commissionRate = 5;
-    let isPercentage = true;
-
-    try {
-      let matchedCategoryDoc = null;
-      if (resolvedCategory) {
-        const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const catConditions = [{ name: new RegExp(`^${safeCat}$`, 'i') }];
-        if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
-          catConditions.unshift({ _id: resolvedCategory });
-        }
-        matchedCategoryDoc = await Category.findOne({ $or: catConditions });
-      } else if (verifiedVendorId) {
-        const vendorDoc = await Vendor.findById(verifiedVendorId).select('businessCategories').lean();
-        const firstVendorCat = vendorDoc?.businessCategories?.[0];
-        if (firstVendorCat) {
-          if (/^[a-f0-9]{24}$/i.test(String(firstVendorCat))) {
-            matchedCategoryDoc = await Category.findById(firstVendorCat);
-          } else {
-            resolvedCategory = String(firstVendorCat).trim();
-            const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            matchedCategoryDoc = await Category.findOne({ name: new RegExp(`^${safeCat}$`, 'i') });
-          }
-        }
-      }
-
-      if (matchedCategoryDoc) {
-        resolvedCategory = matchedCategoryDoc.name || resolvedCategory;
-        if (matchedCategoryDoc.commissionRate != null) {
-          commissionRate = Number(matchedCategoryDoc.commissionRate);
-          isPercentage = matchedCategoryDoc.commissionType !== 'fixed';
-        }
-      } else if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
-        resolvedCategory = cleanCartItems.find((i) => i.categoryName && !/^[a-f0-9]{24}$/i.test(i.categoryName))?.categoryName || '';
-      }
-
-      if (commissionRate === 5) {
-        const settings = await SystemSettings.findOne();
-        if (settings && settings.defaultCommissionRate != null) {
-          commissionRate = Number(settings.defaultCommissionRate);
-          isPercentage = settings.commissionType !== 'fixed';
-        }
-      }
-    } catch (_) {}
-
-    if (isPercentage) {
-      calculatedCommission = Math.round((baseAmountForCommission * commissionRate) / 100);
-    } else {
-      calculatedCommission = Math.round(commissionRate);
-    }
-
     const parsedTotal = Number(totalAmount) || 0;
     const parsedDelivery = Number(deliveryCharge) || 0;
     const parsedMaterialAmount =
@@ -284,16 +220,71 @@ router.post('/place', protectCustomer, async (req, res) => {
         ? Math.min(parsedTotal, Number(materialAmount))
         : Math.max(0, parsedTotal - parsedDelivery);
 
-    let advancePct = 25;
+    // Resolve human-readable Category name & Vendor doc for dynamic commission
+    let resolvedCategory = String(category || '').trim();
+    if (!resolvedCategory) {
+      resolvedCategory = cleanCartItems.find((i) => i.categoryName)?.categoryName || '';
+    }
+
+    let vendorDocForComm = null;
     try {
-      const advSettings = await SystemSettings.findOne().select('advancePaymentPercentage').lean();
-      if (advSettings && advSettings.advancePaymentPercentage != null) {
-        const rawPct = Number(advSettings.advancePaymentPercentage);
-        if (Number.isFinite(rawPct)) {
-          advancePct = Math.min(100, Math.max(0, rawPct));
+      if (verifiedVendorId) {
+        vendorDocForComm = await Vendor.findById(verifiedVendorId)
+          .select('businessCategories customCommissions')
+          .lean();
+      }
+      let matchedCategoryDoc = null;
+      if (resolvedCategory) {
+        const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const catConditions = [{ name: new RegExp(`^${safeCat}$`, 'i') }];
+        if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
+          catConditions.unshift({ _id: resolvedCategory });
+        }
+        matchedCategoryDoc = await Category.findOne({ $or: catConditions }).lean();
+      } else if (vendorDocForComm?.businessCategories?.[0]) {
+        const firstVendorCat = vendorDocForComm.businessCategories[0];
+        if (/^[a-f0-9]{24}$/i.test(String(firstVendorCat))) {
+          matchedCategoryDoc = await Category.findById(firstVendorCat).lean();
+        } else {
+          resolvedCategory = String(firstVendorCat).trim();
+          const safeCat = resolvedCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          matchedCategoryDoc = await Category.findOne({ name: new RegExp(`^${safeCat}$`, 'i') }).lean();
         }
       }
+
+      if (matchedCategoryDoc?.name) {
+        resolvedCategory = matchedCategoryDoc.name;
+      } else if (/^[a-f0-9]{24}$/i.test(resolvedCategory)) {
+        resolvedCategory =
+          cleanCartItems.find((i) => i.categoryName && !/^[a-f0-9]{24}$/i.test(i.categoryName))
+            ?.categoryName || '';
+      }
     } catch (_) {}
+
+    const syncedSettings = (await ensureCommissionPolicySynced()) || (await SystemSettings.findOne().lean());
+
+    // Dynamic Commission Calculation:
+    // - 3% on Sariya (Steel/Iron/TMT) & Cement (or configured steelCementCommissionRate)
+    // - 7% on all other materials (or configured defaultCommissionRate)
+    // - Respects Category custom rates & Vendor custom overrides dynamically per cart item
+    const calculatedCommission = await calculateOrderCommission({
+      cartItems: cleanCartItems,
+      category: resolvedCategory,
+      itemsText: items,
+      materialAmount: parsedMaterialAmount,
+      totalAmount: parsedTotal,
+      deliveryCharge: parsedDelivery,
+      vendorDoc: vendorDocForComm,
+      settings: syncedSettings,
+    });
+
+    let advancePct = 25;
+    if (syncedSettings && syncedSettings.advancePaymentPercentage != null) {
+      const rawPct = Number(syncedSettings.advancePaymentPercentage);
+      if (Number.isFinite(rawPct)) {
+        advancePct = Math.min(100, Math.max(0, rawPct));
+      }
+    }
 
     const requiredAdvanceAmount = Math.round((parsedMaterialAmount * advancePct) / 100);
     const remainingAfterAdvance = Math.max(0, parsedTotal - requiredAdvanceAmount);

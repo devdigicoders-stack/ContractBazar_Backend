@@ -8,6 +8,7 @@ const SystemSettings = require('../models/SystemSettings');
 const SupportTicket = require('../models/SupportTicket');
 const Notification = require('../models/Notification');
 const { protectVendor } = require('../middleware/authMiddleware');
+const { ensureCommissionPolicySynced, calculateOrderCommission } = require('../utils/commissionHelper');
 
 // @route   GET /api/vendor/settings/profile
 // @desc    Get complete logged-in vendor profile, settings & store status
@@ -165,10 +166,11 @@ router.get('/bank-payouts', protectVendor, async (req, res) => {
       Order.find({
         $or: [{ vendorId: vendor._id }, { vendor: vendor.businessName }],
       }).sort({ deliveredAt: -1, createdAt: -1 }),
-      SystemSettings.findOne(),
+      ensureCommissionPolicySynced(),
     ]);
 
-    const defaultRate = Number(sysSettings?.defaultCommissionRate ?? 5);
+    const defaultRate = Number(sysSettings?.defaultCommissionRate ?? 7);
+    const steelCementRate = Number(sysSettings?.steelCementCommissionRate ?? 3);
     const defaultType = sysSettings?.defaultCommissionType || 'Percentage';
     const deliveredOrders = orders.filter(
       (o) => o.status === 'Delivered' || o.status === 'Completed'
@@ -180,48 +182,51 @@ router.get('/bank-payouts', protectVendor, async (req, res) => {
     let totalGross = 0;
     let totalCommission = 0;
 
-    const orderLedger = deliveredOrders.map((o) => {
-      const gross = Number(o.grandTotal ?? o.totalAmount ?? 0);
-      let comm = Number(o.adminCommission || 0);
+    const orderLedger = await Promise.all(
+      deliveredOrders.map(async (o) => {
+        const gross = Number(o.grandTotal ?? o.totalAmount ?? 0);
+        let comm = Number(o.adminCommission || 0);
 
-      if (comm <= 0 && gross > 0) {
-        const customCatRate =
-          vendor.customCommissions && typeof vendor.customCommissions.get === 'function'
-            ? vendor.customCommissions.get(o.category)
-            : vendor.customCommissions?.[o.category];
-        const rate = customCatRate != null ? Number(customCatRate) : defaultRate;
-        comm =
-          defaultType === 'Flat'
-            ? Math.min(gross, rate)
-            : Math.round((gross * rate) / 100);
-      }
+        if (comm <= 0 && gross > 0) {
+          comm = await calculateOrderCommission({
+            cartItems: o.cartItems,
+            category: o.category,
+            itemsText: o.items,
+            materialAmount: o.materialAmount,
+            totalAmount: gross,
+            deliveryCharge: o.deliveryCharge,
+            vendorDoc: vendor,
+            settings: sysSettings,
+          });
+        }
 
-      const netShare = Math.max(0, gross - comm);
-      const isOnline =
-        o.paymentMode === 'Online' ||
-        o.paymentMode === 'UPI' ||
-        o.paymentMode === 'Razorpay';
+        const netShare = Math.max(0, gross - comm);
+        const isOnline =
+          o.paymentMode === 'Online' ||
+          o.paymentMode === 'UPI' ||
+          o.paymentMode === 'Razorpay';
 
-      totalGross += gross;
-      totalCommission += comm;
-      if (isOnline) {
-        totalOnline += gross;
-        totalOnlineCommission += comm;
-      } else {
-        totalCOD += gross;
-      }
+        totalGross += gross;
+        totalCommission += comm;
+        if (isOnline) {
+          totalOnline += gross;
+          totalOnlineCommission += comm;
+        } else {
+          totalCOD += gross;
+        }
 
-      return {
-        orderId: o.orderId,
-        customer: o.customer || 'Customer',
-        paymentMode: o.paymentMode || 'COD',
-        paymentStatus: o.paymentStatus || 'Completed',
-        grossAmount: Math.round(gross),
-        commission: Math.round(comm),
-        netAmount: Math.round(netShare),
-        deliveredAt: o.deliveredAt || o.updatedAt || o.createdAt,
-      };
-    });
+        return {
+          orderId: o.orderId,
+          customer: o.customer || 'Customer',
+          paymentMode: o.paymentMode || 'COD',
+          paymentStatus: o.paymentStatus || 'Completed',
+          grossAmount: Math.round(gross),
+          commission: Math.round(comm),
+          netAmount: Math.round(netShare),
+          deliveredAt: o.deliveredAt || o.updatedAt || o.createdAt,
+        };
+      })
+    );
 
     const settledPayout = Number(vendor.settledPayout || 0);
     const onlineNetPayable = Math.max(0, totalOnline - totalOnlineCommission);
@@ -355,12 +360,12 @@ router.get('/dashboard-summary', protectVendor, async (req, res) => {
 // @access  Public
 router.get('/support-config', async (req, res) => {
   try {
-    let settings = await SystemSettings.findOne();
-    if (!settings) settings = await SystemSettings.create({});
+    const settings = (await ensureCommissionPolicySynced()) || (await SystemSettings.findOne()) || (await SystemSettings.create({}));
 
     const payoutCycleDays = Number(settings.payoutCycleDays ?? 7);
     const minPayout = Number(settings.minPayoutAmount ?? 1000);
-    const commRate = Number(settings.defaultCommissionRate ?? 5);
+    const commRate = Number(settings.defaultCommissionRate ?? 7);
+    const steelCementRate = Number(settings.steelCementCommissionRate ?? 3);
     const supportEmail = settings.supportEmail || 'support@contractbazar.com';
 
     return res.status(200).json({
@@ -373,10 +378,11 @@ router.get('/support-config', async (req, res) => {
         payoutCycleDays,
         minPayoutAmount: minPayout,
         defaultCommissionRate: commRate,
+        steelCementCommissionRate: steelCementRate,
         faqs: [
           {
             question: 'When are online order payouts settled to my bank?',
-            answer: `Online / UPI payments are settled on a ${payoutCycleDays}-day cycle (minimum ₹${minPayout}) after deducting platform commission (default ${commRate}% unless custom rates apply). Ensure your Bank/UPI details are updated in Earnings & Payouts.`,
+            answer: `Online / UPI payments are settled on a ${payoutCycleDays}-day cycle (minimum ₹${minPayout}) after deducting platform commission (${steelCementRate}% on Sariya/Steel & Cement, ${commRate}% on other materials unless custom rates apply). Ensure your Bank/UPI details are updated in Earnings & Payouts.`,
           },
           {
             question: 'How do I complete delivery verification?',

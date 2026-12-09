@@ -20,7 +20,11 @@ const categorySchema = new mongoose.Schema(
     commissionRate: {
       type: Number,
       required: [true, 'Commission rate is required'],
-      default: 5,
+      default: 7,
+    },
+    isCustomRate: {
+      type: Boolean,
+      default: false,
     },
     status: {
       type: String,

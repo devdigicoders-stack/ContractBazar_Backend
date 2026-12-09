@@ -1,5 +1,6 @@
 const Category = require('../models/Category');
 const Vendor = require('../models/Vendor');
+const { ensureCommissionPolicySynced, isSteelOrCementText } = require('../utils/commissionHelper');
 
 // Initial default construction categories for Contract Bazar
 const defaultConstructionCategories = [
@@ -7,7 +8,7 @@ const defaultConstructionCategories = [
     name: 'Bricks (ईंट / भट्ठा)',
     hindiName: 'ईंट',
     commissionType: 'percentage',
-    commissionRate: 5,
+    commissionRate: 7,
     status: 'Active',
     units: ['Piece (नग)', '1,000 Pieces (हज़ार ईंट)', 'Trolley (ट्रॉली)', 'Truck (ट्रक)'],
     description: '1st Class Red Clay Bricks, Fly Ash Bricks, Cement Blocks for construction.',
@@ -16,7 +17,7 @@ const defaultConstructionCategories = [
     name: 'Morang (मौरंग)',
     hindiName: 'मौरंग',
     commissionType: 'percentage',
-    commissionRate: 4,
+    commissionRate: 7,
     status: 'Active',
     units: ['CFT (Cubic Feet)', 'Brass (100 CFT)', 'Ton (टन)', 'Trolley (120 CFT)', 'Dumper (500 CFT)'],
     description: 'Red Coarse Morang for concrete foundation and column casting.',
@@ -25,7 +26,7 @@ const defaultConstructionCategories = [
     name: 'Sand / Balu (बालू)',
     hindiName: 'बालू',
     commissionType: 'percentage',
-    commissionRate: 4,
+    commissionRate: 7,
     status: 'Active',
     units: ['CFT (Cubic Feet)', 'Brass (100 CFT)', 'Ton (टन)', 'Trolley', 'Dumper'],
     description: 'River Sand / Fine Balu for plastering and brick masonry work.',
@@ -33,8 +34,8 @@ const defaultConstructionCategories = [
   {
     name: 'Cement (सीमेंट)',
     hindiName: 'सीमेंट',
-    commissionType: 'fixed',
-    commissionRate: 15,
+    commissionType: 'percentage',
+    commissionRate: 3,
     status: 'Active',
     units: ['Bag (50 KG बोरी)', 'Ton (20 Bags)', 'Truckload (200-400 Bags)'],
     description: 'OPC & PPC 43 / 53 Grade Cement (UltraTech, Ambuja, ACC, etc.).',
@@ -43,7 +44,7 @@ const defaultConstructionCategories = [
     name: 'Iron & Steel (सरिया / TMT)',
     hindiName: 'सरिया',
     commissionType: 'percentage',
-    commissionRate: 2.5,
+    commissionRate: 3,
     status: 'Active',
     units: ['KG (किलोग्राम)', 'Quintal (100 KG)', 'Ton (1,000 KG)', 'Piece (12m Rod)', 'Bundle'],
     description: 'Fe 550D / Fe 500 TMT Steel Rebars (8mm, 10mm, 12mm, 16mm, 20mm, 25mm).',
@@ -52,7 +53,7 @@ const defaultConstructionCategories = [
     name: 'Gitti / Aggregate (गिट्टी)',
     hindiName: 'गिट्टी',
     commissionType: 'percentage',
-    commissionRate: 4,
+    commissionRate: 7,
     status: 'Active',
     units: ['CFT (Cubic Feet)', 'Brass (100 CFT)', 'Ton (टन)', 'Dumper (500 CFT)'],
     description: '10mm, 20mm and 40mm crushed blue stone aggregate for concrete.',
@@ -64,6 +65,7 @@ const defaultConstructionCategories = [
 // @access  Private (Admin Protected)
 const getCategories = async (req, res) => {
   try {
+    await ensureCommissionPolicySynced();
     const categories = await Category.find().sort({ createdAt: -1 }).lean();
 
     // Enhance each category with vendor count from Vendor model
@@ -107,14 +109,13 @@ const createCategory = async (req, res) => {
       });
     }
 
-    if (commissionRate === undefined || commissionRate === null || isNaN(commissionRate)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Valid commission rate is required',
-      });
-    }
-
-    const rate = parseFloat(commissionRate);
+    const syncedSettings = await ensureCommissionPolicySynced();
+    const isSpecialCat = isSteelOrCementText(`${name} ${hindiName || ''}`);
+    const fallbackRate = isSpecialCat
+      ? Number(syncedSettings?.steelCementCommissionRate ?? 3)
+      : Number(syncedSettings?.defaultCommissionRate ?? 7);
+    const hasExplicitRate = commissionRate !== undefined && commissionRate !== null && commissionRate !== '' && !isNaN(commissionRate);
+    const rate = hasExplicitRate ? parseFloat(commissionRate) : fallbackRate;
     if (rate < 0) {
       return res.status(400).json({
         success: false,
@@ -138,6 +139,7 @@ const createCategory = async (req, res) => {
       hindiName: hindiName ? hindiName.trim() : '',
       commissionType: commissionType === 'fixed' ? 'fixed' : 'percentage',
       commissionRate: rate,
+      isCustomRate: hasExplicitRate && rate !== fallbackRate,
       status: status === 'Inactive' ? 'Inactive' : 'Active',
       units: Array.isArray(units) ? units : (units ? [units] : []),
       description: description ? description.trim() : '',
@@ -179,6 +181,7 @@ const updateCategory = async (req, res) => {
     }
     if (commissionType) {
       category.commissionType = commissionType === 'fixed' ? 'fixed' : 'percentage';
+      category.isCustomRate = true;
     }
     if (commissionRate !== undefined && !isNaN(commissionRate)) {
       const rate = parseFloat(commissionRate);
@@ -186,6 +189,7 @@ const updateCategory = async (req, res) => {
         return res.status(400).json({ success: false, message: 'Commission rate cannot be negative' });
       }
       category.commissionRate = rate;
+      category.isCustomRate = true;
     }
     if (status) {
       category.status = status === 'Inactive' ? 'Inactive' : 'Active';
@@ -244,6 +248,7 @@ const deleteCategory = async (req, res) => {
 // @access  Public
 const getPublicCategories = async (req, res) => {
   try {
+    await ensureCommissionPolicySynced();
     const categories = await Category.find({ status: 'Active' }).sort({ createdAt: -1 }).lean();
 
     return res.status(200).json({

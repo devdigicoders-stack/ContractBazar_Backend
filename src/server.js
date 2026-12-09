@@ -8,7 +8,10 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 // Connect to Database
 const connectDB = require('./config/db');
-connectDB();
+const { ensureCommissionPolicySynced } = require('./utils/commissionHelper');
+connectDB().then(() => {
+  ensureCommissionPolicySynced().catch(() => {});
+});
 
 const app = express();
 

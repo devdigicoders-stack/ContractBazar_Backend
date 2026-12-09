@@ -10,6 +10,11 @@ const BulkQuoteRequest = require('../models/BulkQuoteRequest');
 const SupportTicket = require('../models/SupportTicket');
 const Notification = require('../models/Notification');
 const { sendPushNotification } = require('../services/notificationService');
+const {
+  calculateOrderCommission,
+  ensureCommissionPolicySynced,
+  syncDefaultCategoryRates,
+} = require('../utils/commissionHelper');
 
 // ==========================================
 // OPTIMIZED DASHBOARD STATS (Fast Parallel Aggregate)
@@ -715,15 +720,30 @@ const createOrder = async (req, res) => {
     const materialAmount = Math.max(0, parsedTotal - parsedDelivery);
 
     let advancePct = 25;
-    try {
-      const settings = await SystemSettings.findOne().select('advancePaymentPercentage').lean();
-      if (settings && settings.advancePaymentPercentage != null) {
-        const rawPct = Number(settings.advancePaymentPercentage);
-        if (Number.isFinite(rawPct)) {
-          advancePct = Math.min(100, Math.max(0, rawPct));
-        }
+    const settings = (await ensureCommissionPolicySynced()) || (await SystemSettings.findOne().lean());
+    if (settings && settings.advancePaymentPercentage != null) {
+      const rawPct = Number(settings.advancePaymentPercentage);
+      if (Number.isFinite(rawPct)) {
+        advancePct = Math.min(100, Math.max(0, rawPct));
       }
-    } catch (_) {}
+    }
+
+    const vendorDocForComm = vendorId
+      ? await Vendor.findById(vendorId).select('customCommissions').lean()
+      : null;
+
+    const computedCommission =
+      adminCommission !== undefined && adminCommission !== null && adminCommission !== ''
+        ? Number(adminCommission)
+        : await calculateOrderCommission({
+            category: category || '',
+            itemsText: items,
+            materialAmount,
+            totalAmount: parsedTotal,
+            deliveryCharge: parsedDelivery,
+            vendorDoc: vendorDocForComm,
+            settings,
+          });
 
     const requiredAdvance = Math.round((materialAmount * advancePct) / 100);
     const isMainOnline = String(paymentMode || '').toLowerCase().includes('online');
@@ -778,7 +798,7 @@ const createOrder = async (req, res) => {
       balancePaymentMode: resolvedBalMode,
       advancePaid,
       balanceAmount,
-      adminCommission: adminCommission ? Number(adminCommission) : Math.round(parsedTotal * 0.05),
+      adminCommission: computedCommission,
       paymentMode: effectivePaymentMode,
       paymentStatus,
       status: 'Pending',
@@ -1067,10 +1087,7 @@ const getRevenueCommissionStats = async (req, res) => {
 // ==========================================
 const getSettings = async (req, res) => {
   try {
-    let settings = await SystemSettings.findOne();
-    if (!settings) {
-      settings = await SystemSettings.create({});
-    }
+    const settings = (await ensureCommissionPolicySynced()) || (await SystemSettings.findOne()) || (await SystemSettings.create({}));
     return res.status(200).json({ success: true, settings });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -1079,13 +1096,25 @@ const getSettings = async (req, res) => {
 
 const updateSettings = async (req, res) => {
   try {
-    let settings = await SystemSettings.findOne();
+    let settings = (await ensureCommissionPolicySynced()) || (await SystemSettings.findOne());
     if (!settings) {
-      settings = new SystemSettings(req.body);
+      settings = new SystemSettings({ ...req.body, commissionPolicySynced: true });
     } else {
       Object.assign(settings, req.body);
+      settings.commissionPolicySynced = true;
     }
     await settings.save();
+
+    if (
+      req.body.steelCementCommissionRate !== undefined ||
+      req.body.defaultCommissionRate !== undefined
+    ) {
+      await syncDefaultCategoryRates({
+        steelCementRate: Number(settings.steelCementCommissionRate ?? 3),
+        defaultRate: Number(settings.defaultCommissionRate ?? 7),
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Platform settings updated successfully',

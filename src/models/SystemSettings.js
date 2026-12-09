@@ -38,7 +38,15 @@ const systemSettingsSchema = new mongoose.Schema(
     },
     defaultCommissionRate: {
       type: Number,
-      default: 5, // 5%
+      default: 7, // 7% for general materials
+    },
+    steelCementCommissionRate: {
+      type: Number,
+      default: 3, // 3% for Sariya (Steel) & Cement
+    },
+    commissionPolicySynced: {
+      type: Boolean,
+      default: false,
     },
     // Mandatory Material Advance Payment (%)
     advancePaymentPercentage: {
