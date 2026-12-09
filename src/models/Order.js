@@ -43,6 +43,30 @@ const orderSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    materialAmount: {
+      type: Number,
+      default: 0,
+    },
+    advancePercentage: {
+      type: Number,
+      default: 25,
+    },
+    advanceAmount: {
+      type: Number,
+      default: 0,
+    },
+    advancePaymentMode: {
+      type: String,
+      default: 'Online',
+    },
+    advancePaymentStatus: {
+      type: String,
+      default: 'Pending',
+    },
+    balancePaymentMode: {
+      type: String,
+      default: 'COD',
+    },
     advancePaid: {
       type: Number,
       default: 0,

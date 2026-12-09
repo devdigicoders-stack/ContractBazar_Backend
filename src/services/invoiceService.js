@@ -252,6 +252,11 @@ async function buildInvoiceData(order, prefetched = {}) {
     isPaid,
     paymentId: order.paymentId || '',
     razorpayOrderId: order.razorpayOrderId || '',
+    advancePercentage: Number(order.advancePercentage ?? 25),
+    advanceAmount: round2(Number(order.advanceAmount) || Math.round((materialTotal * Number(order.advancePercentage ?? 25)) / 100)),
+    advancePaymentMode: order.advancePaymentMode || (isPaid ? 'Online' : 'COD'),
+    advancePaymentStatus: order.advancePaymentStatus || (advancePaid > 0 ? 'Paid' : 'Pending (COD)'),
+    balancePaymentMode: order.balancePaymentMode || (isPaid ? 'Online' : 'COD'),
     advancePaid,
     balanceDue,
     seller: {

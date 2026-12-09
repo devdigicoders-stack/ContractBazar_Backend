@@ -79,6 +79,30 @@ router.post('/verify-razorpay-payment', protectCustomer, async (req, res) => {
   }
 });
 
+// @route   GET /api/customer/orders/checkout-config
+// @desc    Get dynamic checkout configuration (mandatory material advance percentage, etc.)
+// @access  Public
+router.get('/checkout-config', async (req, res) => {
+  try {
+    let settings = await SystemSettings.findOne().lean();
+    if (!settings) {
+      settings = await SystemSettings.create({});
+    }
+    const rawPct = Number(settings.advancePaymentPercentage ?? 25);
+    const advancePaymentPercentage = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 25;
+    return res.status(200).json({
+      success: true,
+      advancePaymentPercentage,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      advancePaymentPercentage: 25,
+      message: error.message,
+    });
+  }
+});
+
 // @route   POST /api/customer/orders/place
 // @desc    Place a new construction material order (Flipkart style checkout)
 // @access  Protected (Customer)
@@ -91,8 +115,11 @@ router.post('/place', protectCustomer, async (req, res) => {
       items,
       cartItems,
       totalAmount,
+      materialAmount,
       deliveryCharge,
       paymentMode,
+      advancePaymentMode,
+      balancePaymentMode,
       siteAddress,
       deliveryLandmark,
       distanceKm,
@@ -109,8 +136,22 @@ router.post('/place', protectCustomer, async (req, res) => {
       });
     }
 
-    // Verify Razorpay signature if Online payment includes signature
-    if (paymentMode === 'Online' && razorpayOrderId && paymentId && razorpaySignature) {
+    const requestedAdvMode =
+      String(advancePaymentMode || (paymentMode === 'Online' ? 'Online' : 'COD')).toLowerCase() === 'online'
+        ? 'Online'
+        : 'COD';
+    const requestedBalMode =
+      String(balancePaymentMode || (paymentMode === 'Online' ? 'Online' : 'COD')).toLowerCase() === 'online'
+        ? 'Online'
+        : 'COD';
+
+    // Verify Razorpay signature whenever any online portion (advance or full/balance) includes signature
+    if (
+      (paymentMode === 'Online' || requestedAdvMode === 'Online' || requestedBalMode === 'Online') &&
+      razorpayOrderId &&
+      paymentId &&
+      razorpaySignature
+    ) {
       const secret = process.env.RAZORPAY_KEY_SECRET || 'SMtig3JkAqFP7nIMpODyyuAL';
       const expected = crypto
         .createHmac('sha256', secret)
@@ -237,9 +278,55 @@ router.post('/place', protectCustomer, async (req, res) => {
     }
 
     const parsedTotal = Number(totalAmount) || 0;
-    const isOnline = paymentMode === 'Online';
-    const parsedAdvance = isOnline ? parsedTotal : (Number(req.body.advancePaid) || 0);
-    const parsedBalance = Math.max(0, parsedTotal - parsedAdvance);
+    const parsedDelivery = Number(deliveryCharge) || 0;
+    const parsedMaterialAmount =
+      Number(materialAmount) > 0
+        ? Math.min(parsedTotal, Number(materialAmount))
+        : Math.max(0, parsedTotal - parsedDelivery);
+
+    let advancePct = 25;
+    try {
+      const advSettings = await SystemSettings.findOne().select('advancePaymentPercentage').lean();
+      if (advSettings && advSettings.advancePaymentPercentage != null) {
+        const rawPct = Number(advSettings.advancePaymentPercentage);
+        if (Number.isFinite(rawPct)) {
+          advancePct = Math.min(100, Math.max(0, rawPct));
+        }
+      }
+    } catch (_) {}
+
+    const requiredAdvanceAmount = Math.round((parsedMaterialAmount * advancePct) / 100);
+    const remainingAfterAdvance = Math.max(0, parsedTotal - requiredAdvanceAmount);
+
+    let parsedAdvancePaid = 0;
+    let effectivePaymentMode = 'COD';
+    let advancePayStatus = 'Pending (COD)';
+    let orderPaymentStatus = 'Pending';
+
+    if (requestedAdvMode === 'Online' && requestedBalMode === 'Online') {
+      parsedAdvancePaid = parsedTotal;
+      effectivePaymentMode = 'Online';
+      advancePayStatus = 'Paid';
+      orderPaymentStatus = 'Completed';
+    } else if (requestedAdvMode === 'Online' && requestedBalMode === 'COD') {
+      parsedAdvancePaid = requiredAdvanceAmount;
+      effectivePaymentMode = 'COD';
+      advancePayStatus = 'Paid';
+      orderPaymentStatus = requiredAdvanceAmount > 0 ? 'Partially Paid' : 'Pending';
+    } else if (requestedAdvMode === 'COD' && requestedBalMode === 'Online') {
+      parsedAdvancePaid = remainingAfterAdvance;
+      effectivePaymentMode = 'COD';
+      advancePayStatus = 'Pending (COD)';
+      orderPaymentStatus = remainingAfterAdvance > 0 ? 'Partially Paid' : 'Pending';
+    } else {
+      // Advance via COD + Balance via COD
+      parsedAdvancePaid = 0;
+      effectivePaymentMode = 'COD';
+      advancePayStatus = 'Pending (COD)';
+      orderPaymentStatus = 'Pending';
+    }
+
+    const parsedBalance = Math.max(0, parsedTotal - parsedAdvancePaid);
 
     const newOrder = await Order.create({
       orderId,
@@ -252,15 +339,21 @@ router.post('/place', protectCustomer, async (req, res) => {
       items,
       cartItems: cleanCartItems,
       totalAmount: parsedTotal,
-      deliveryCharge: Number(deliveryCharge) || 0,
-      advancePaid: parsedAdvance,
+      deliveryCharge: parsedDelivery,
+      materialAmount: parsedMaterialAmount,
+      advancePercentage: advancePct,
+      advanceAmount: requiredAdvanceAmount,
+      advancePaymentMode: requestedAdvMode,
+      advancePaymentStatus: advancePayStatus,
+      balancePaymentMode: requestedBalMode,
+      advancePaid: parsedAdvancePaid,
       balanceAmount: parsedBalance,
       adminCommission: calculatedCommission,
-      paymentMode: paymentMode || 'COD',
+      paymentMode: effectivePaymentMode,
       paymentId: paymentId || '',
       razorpayOrderId: razorpayOrderId || '',
       razorpaySignature: razorpaySignature || '',
-      paymentStatus: isOnline ? 'Completed' : (parsedAdvance > 0 ? 'Partially Paid' : 'Pending'),
+      paymentStatus: orderPaymentStatus,
       status: 'Order Placed',
       internalStatus: 'New Order Received',
       timeline: [
@@ -317,12 +410,13 @@ router.post('/place', protectCustomer, async (req, res) => {
     try {
       if (verifiedVendorId) {
         const vendorDoc = await Vendor.findById(verifiedVendorId);
+        const advLabel = `${newOrder.advancePercentage || 25}% Material Advance: ₹${newOrder.advanceAmount || 0} (${newOrder.advancePaymentMode || 'COD'} - ${newOrder.advancePaymentStatus || 'Pending'})`;
         await Notification.create({
           recipientRole: 'vendor',
           recipientId: verifiedVendorId,
           recipientPhone: vendorDoc?.mobileNumber || '',
           title: '🔔 Naya Order Prapt Hua!',
-          body: `${newOrder.customer} ne ₹${newOrder.totalAmount} ka naya order (#${newOrder.orderId}) diya hai.`,
+          body: `${newOrder.customer} ne ₹${newOrder.totalAmount} ka order (#${newOrder.orderId}) diya. ${advLabel} • Site Balance: ₹${newOrder.balanceAmount}`,
           type: 'NEW_ORDER',
           orderId: newOrder.orderId,
           data: {
@@ -335,7 +429,7 @@ router.post('/place', protectCustomer, async (req, res) => {
           sendPushNotification({
             tokens: vendorDoc.fcmToken,
             title: '🔔 Naya Order Prapt Hua!',
-            body: `${newOrder.customer} ne ₹${newOrder.totalAmount} ka naya order (#${newOrder.orderId}) diya hai.`,
+            body: `${newOrder.customer} ne ₹${newOrder.totalAmount} ka order (#${newOrder.orderId}) diya. ${advLabel} • Balance: ₹${newOrder.balanceAmount}`,
             data: {
               orderId: newOrder.orderId,
               category: newOrder.category || '',

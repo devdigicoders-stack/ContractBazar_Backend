@@ -599,6 +599,7 @@ const updateOrderStatus = async (req, res) => {
         const finalOrderTotal = Number(order.grandTotal ?? order.totalAmount ?? 0);
         order.deliveredAt = order.deliveredAt || new Date();
         order.paymentStatus = 'Completed';
+        order.advancePaymentStatus = 'Paid';
         order.advancePaid = finalOrderTotal;
         order.balanceAmount = 0;
       } else if (nextStatus === 'Cancelled' && prevStatus !== 'Cancelled') {
@@ -692,6 +693,8 @@ const createOrder = async (req, res) => {
       deliveryCharge,
       adminCommission,
       paymentMode,
+      advancePaymentMode,
+      balancePaymentMode,
       siteAddress,
       driver,
     } = req.body;
@@ -707,6 +710,56 @@ const createOrder = async (req, res) => {
     const orderId = `CB-${Math.floor(10000 + Math.random() * 90000)}`;
     const deliveryOtp = `${Math.floor(1000 + Math.random() * 9000)}`;
 
+    const parsedTotal = Number(totalAmount) || 0;
+    const parsedDelivery = deliveryCharge ? Number(deliveryCharge) : 0;
+    const materialAmount = Math.max(0, parsedTotal - parsedDelivery);
+
+    let advancePct = 25;
+    try {
+      const settings = await SystemSettings.findOne().select('advancePaymentPercentage').lean();
+      if (settings && settings.advancePaymentPercentage != null) {
+        const rawPct = Number(settings.advancePaymentPercentage);
+        if (Number.isFinite(rawPct)) {
+          advancePct = Math.min(100, Math.max(0, rawPct));
+        }
+      }
+    } catch (_) {}
+
+    const requiredAdvance = Math.round((materialAmount * advancePct) / 100);
+    const isMainOnline = String(paymentMode || '').toLowerCase().includes('online');
+    const resolvedAdvMode =
+      String(advancePaymentMode || (isMainOnline ? 'Online' : 'COD')).toLowerCase() === 'online'
+        ? 'Online'
+        : 'COD';
+    const resolvedBalMode =
+      String(balancePaymentMode || (isMainOnline ? 'Online' : 'COD')).toLowerCase() === 'online'
+        ? 'Online'
+        : 'COD';
+
+    let advancePaid = 0;
+    let effectivePaymentMode = 'COD';
+    let advancePaymentStatus = 'Pending (COD)';
+    let paymentStatus = 'Pending';
+
+    if (resolvedAdvMode === 'Online' && resolvedBalMode === 'Online') {
+      advancePaid = parsedTotal;
+      effectivePaymentMode = 'Online';
+      advancePaymentStatus = 'Paid';
+      paymentStatus = 'Completed';
+    } else if (resolvedAdvMode === 'Online' && resolvedBalMode === 'COD') {
+      advancePaid = requiredAdvance;
+      effectivePaymentMode = 'COD';
+      advancePaymentStatus = 'Paid';
+      paymentStatus = requiredAdvance > 0 ? 'Partially Paid' : 'Pending';
+    } else if (resolvedAdvMode === 'COD' && resolvedBalMode === 'Online') {
+      advancePaid = Math.max(0, parsedTotal - requiredAdvance);
+      effectivePaymentMode = 'COD';
+      advancePaymentStatus = 'Pending (COD)';
+      paymentStatus = advancePaid > 0 ? 'Partially Paid' : 'Pending';
+    }
+
+    const balanceAmount = Math.max(0, parsedTotal - advancePaid);
+
     const newOrder = await Order.create({
       orderId,
       customer,
@@ -715,10 +768,19 @@ const createOrder = async (req, res) => {
       vendorId: vendorId || null,
       category: category || 'Bricks & Cement',
       items,
-      totalAmount: Number(totalAmount),
-      deliveryCharge: deliveryCharge ? Number(deliveryCharge) : 0,
-      adminCommission: adminCommission ? Number(adminCommission) : Math.round(Number(totalAmount) * 0.05),
-      paymentMode: paymentMode || 'COD',
+      totalAmount: parsedTotal,
+      deliveryCharge: parsedDelivery,
+      materialAmount,
+      advancePercentage: advancePct,
+      advanceAmount: requiredAdvance,
+      advancePaymentMode: resolvedAdvMode,
+      advancePaymentStatus,
+      balancePaymentMode: resolvedBalMode,
+      advancePaid,
+      balanceAmount,
+      adminCommission: adminCommission ? Number(adminCommission) : Math.round(parsedTotal * 0.05),
+      paymentMode: effectivePaymentMode,
+      paymentStatus,
       status: 'Pending',
       driver: driver || 'Not Assigned',
       deliveryOtp,
@@ -819,7 +881,7 @@ const getRevenueCommissionStats = async (req, res) => {
       Order.find(dateMatch)
         .sort({ createdAt: -1 })
         .limit(20)
-        .select('orderId customer vendor category items totalAmount deliveryCharge adminCommission paymentMode status createdAt')
+        .select('orderId customer vendor category items totalAmount deliveryCharge materialAmount advancePercentage advanceAmount advancePaymentMode advancePaymentStatus balancePaymentMode advancePaid balanceAmount adminCommission paymentMode paymentStatus status createdAt')
         .lean(),
 
       Category.find().select('_id name').lean(),

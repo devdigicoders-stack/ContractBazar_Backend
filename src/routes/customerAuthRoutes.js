@@ -24,6 +24,7 @@ async function getLiveSupportConfig() {
   const supportEmail = settings.supportEmail || 'support@contractbazar.com';
   const emergencyHelpline = settings.emergencyHelpline || '1800-123-4567';
   const platformName = settings.platformName || 'Contract Bazar';
+  const advancePaymentPercentage = Number(settings.advancePaymentPercentage ?? 25);
 
   return {
     platformName,
@@ -33,6 +34,7 @@ async function getLiveSupportConfig() {
     defaultFreeDeliveryKm: freeKm,
     defaultPerKmCharge: perKm,
     maxDeliveryRadiusKm: maxKm,
+    advancePaymentPercentage,
     maintenanceMode: Boolean(settings.maintenanceMode),
     maintenanceNotice: settings.maintenanceNotice || '',
     faqs: [

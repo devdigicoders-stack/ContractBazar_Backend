@@ -40,6 +40,11 @@ const systemSettingsSchema = new mongoose.Schema(
       type: Number,
       default: 5, // 5%
     },
+    // Mandatory Material Advance Payment (%)
+    advancePaymentPercentage: {
+      type: Number,
+      default: 25, // 25% of material rate
+    },
     // Platform operational toggles
     allowNewVendorRegistrations: {
       type: Boolean,
