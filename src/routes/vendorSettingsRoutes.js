@@ -13,6 +13,64 @@ const { ensureCommissionPolicySynced, calculateOrderCommission } = require('../u
 // @route   GET /api/vendor/settings/profile
 // @desc    Get complete logged-in vendor profile, settings & store status
 // @access  Protected (Vendor)
+const getRatingQualityLabel = (rating, totalReviews) => {
+  const num = Number(rating || 0);
+  if (num <= 0 && Number(totalReviews || 0) === 0) return 'Unrated';
+  if (num < 3) return 'Poor';
+  if (num < 4) return 'Average';
+  return 'Good';
+};
+
+const computeVendorRatingAnalytics = (vendor, orders = []) => {
+  const ratedOrders = (orders || [])
+    .filter((o) => Number(o.customerRating) >= 1)
+    .sort((a, b) => {
+      const da = new Date(a.reviewedAt || a.customerRatedAt || a.updatedAt || a.createdAt || 0).getTime();
+      const db = new Date(b.reviewedAt || b.customerRatedAt || b.updatedAt || b.createdAt || 0).getTime();
+      return db - da;
+    });
+
+  const totalReviews = ratedOrders.length > 0 ? ratedOrders.length : Number(vendor?.totalReviews || 0);
+  const rawRating =
+    ratedOrders.length > 0
+      ? Number(
+          (
+            ratedOrders.reduce((sum, o) => sum + Number(o.customerRating || 0), 0) /
+            ratedOrders.length
+          ).toFixed(1)
+        )
+      : !vendor?.rating || Number(vendor.rating) === 0
+      ? 4
+      : Number(Number(vendor.rating).toFixed(1));
+
+  const ratingQuality = getRatingQualityLabel(rawRating, totalReviews);
+
+  const ratingBreakdown = {
+    goodCount: ratedOrders.filter((o) => Number(o.customerRating) >= 4).length,
+    averageCount: ratedOrders.filter(
+      (o) => Number(o.customerRating) >= 3 && Number(o.customerRating) < 4
+    ).length,
+    poorCount: ratedOrders.filter((o) => Number(o.customerRating) < 3).length,
+  };
+
+  const recentReviews = ratedOrders.slice(0, 25).map((o) => ({
+    orderId: o.orderId || String(o._id),
+    customer: o.customerName || o.customer || 'Customer',
+    items: o.items || '',
+    rating: Number(o.customerRating),
+    review: (o.customerReview || '').trim(),
+    ratedAt: o.reviewedAt || o.customerRatedAt || o.updatedAt || o.createdAt,
+  }));
+
+  return {
+    rating: rawRating,
+    totalReviews,
+    ratingQuality,
+    ratingBreakdown,
+    recentReviews,
+  };
+};
+
 router.get('/profile', protectVendor, async (req, res) => {
   try {
     const vendor = await Vendor.findById(req.vendor._id).select('-password');
@@ -20,9 +78,26 @@ router.get('/profile', protectVendor, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
 
+    const ratedOrders = await Order.find({
+      $or: [{ vendorId: vendor._id }, { vendor: vendor.businessName }],
+      customerRating: { $gte: 1 },
+    }).select(
+      'orderId customer customerName items customerRating customerReview reviewedAt customerRatedAt updatedAt createdAt'
+    );
+
+    const analytics = computeVendorRatingAnalytics(vendor, ratedOrders);
+    const enrichedVendor = {
+      ...vendor.toObject(),
+      rating: analytics.rating,
+      totalReviews: analytics.totalReviews,
+      ratingQuality: analytics.ratingQuality,
+      ratingBreakdown: analytics.ratingBreakdown,
+      recentReviews: analytics.recentReviews,
+    };
+
     return res.status(200).json({
       success: true,
-      vendor,
+      vendor: enrichedVendor,
     });
   } catch (error) {
     console.error('[Get Vendor Profile Error]:', error);
@@ -334,6 +409,8 @@ router.get('/dashboard-summary', protectVendor, async (req, res) => {
 
     const activeProducts = await Product.countDocuments({ vendorId, isActive: true });
     const totalDrivers = await Driver.countDocuments({ vendorId });
+    const vendorDoc = await Vendor.findById(vendorId).select('rating totalReviews businessName');
+    const ratingAnalytics = computeVendorRatingAnalytics(vendorDoc || req.vendor, orders);
 
     return res.status(200).json({
       success: true,
@@ -347,6 +424,11 @@ router.get('/dashboard-summary', protectVendor, async (req, res) => {
         totalEarnings: Math.round(totalEarnings),
         activeProducts,
         totalDrivers,
+        rating: ratingAnalytics.rating,
+        totalReviews: ratingAnalytics.totalReviews,
+        ratingQuality: ratingAnalytics.ratingQuality,
+        ratingBreakdown: ratingAnalytics.ratingBreakdown,
+        recentReviews: ratingAnalytics.recentReviews,
       },
     });
   } catch (error) {
