@@ -9,8 +9,13 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 // Connect to Database
 const connectDB = require('./config/db');
 const { ensureCommissionPolicySynced } = require('./utils/commissionHelper');
+const VendorModelForRatingSync = require('./models/Vendor');
 connectDB().then(() => {
   ensureCommissionPolicySynced().catch(() => {});
+  VendorModelForRatingSync.updateMany(
+    { totalReviews: 0, $or: [{ rating: { $exists: false } }, { rating: null }, { rating: 0 }] },
+    { $set: { rating: 4 } }
+  ).catch(() => {});
 });
 
 const app = express();

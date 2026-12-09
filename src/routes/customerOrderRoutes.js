@@ -1177,10 +1177,14 @@ router.post('/:id/review', protectCustomer, async (req, res) => {
         { $group: { _id: null, avgRating: { $avg: '$customerRating' }, total: { $sum: 1 } } },
       ]);
 
+      let updatedVendorRating = null;
+      let updatedVendorTotalReviews = null;
       if (agg.length > 0) {
+        updatedVendorRating = Math.round(agg[0].avgRating * 10) / 10;
+        updatedVendorTotalReviews = agg[0].total;
         await Vendor.findByIdAndUpdate(targetVendorId, {
-          rating: Math.round(agg[0].avgRating * 10) / 10,
-          totalReviews: agg[0].total,
+          rating: updatedVendorRating,
+          totalReviews: updatedVendorTotalReviews,
         });
       }
 
@@ -1201,6 +1205,14 @@ router.post('/:id/review', protectCustomer, async (req, res) => {
           },
         });
       } catch (_) {}
+
+      return res.status(200).json({
+        success: true,
+        message: 'Thank you for rating your order!',
+        vendorRating: updatedVendorRating,
+        vendorTotalReviews: updatedVendorTotalReviews,
+        order,
+      });
     }
 
     return res.status(200).json({

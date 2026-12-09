@@ -303,6 +303,8 @@ router.post('/register', async (req, res) => {
       rejectionReason: '',
       freeDeliveryKm: 10,
       perKmCharge: 15,
+      rating: 4,
+      totalReviews: 0,
     });
 
     return res.status(201).json({
@@ -314,6 +316,8 @@ router.post('/register', async (req, res) => {
         mobileNumber: newVendor.mobileNumber,
         businessName: newVendor.businessName,
         status: newVendor.status,
+        rating: newVendor.rating,
+        totalReviews: newVendor.totalReviews,
         createdAt: newVendor.createdAt,
       },
     });

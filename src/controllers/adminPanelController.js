@@ -296,7 +296,7 @@ const getVendors = async (req, res) => {
       const effectiveRating =
         combinedReviews.length > 0
           ? Math.round((combinedReviews.reduce((s, r) => s + r.rating, 0) / combinedReviews.length) * 10) / 10
-          : Number(v.rating ?? 0);
+          : (effectiveTotalReviews === 0 && (!v.rating || Number(v.rating) === 0) ? 4 : Number(v.rating));
       const quality = getRatingQualityLabel(effectiveRating, effectiveTotalReviews);
       const poorReviewsCount = combinedReviews.filter((r) => r.rating <= 2).length;
 
