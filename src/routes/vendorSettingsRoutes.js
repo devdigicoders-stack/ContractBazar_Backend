@@ -150,6 +150,32 @@ router.put('/profile', protectVendor, async (req, res) => {
     if (mapLocation !== undefined) vendor.mapLocation = mapLocation;
     if (gstNumber !== undefined) vendor.gstNumber = String(gstNumber).trim().toUpperCase();
     if (profilePhoto !== undefined) vendor.profilePhoto = profilePhoto;
+    if (req.body.bankDetails && typeof req.body.bankDetails === 'object') {
+      const bd = req.body.bankDetails;
+      vendor.bankDetails = {
+        accountHolderName:
+          bd.accountHolderName !== undefined
+            ? String(bd.accountHolderName).trim()
+            : vendor.bankDetails?.accountHolderName || '',
+        accountNumber:
+          bd.accountNumber !== undefined
+            ? String(bd.accountNumber).trim()
+            : vendor.bankDetails?.accountNumber || '',
+        ifscCode:
+          bd.ifscCode !== undefined
+            ? String(bd.ifscCode).toUpperCase().trim()
+            : vendor.bankDetails?.ifscCode || '',
+        bankName:
+          bd.bankName !== undefined
+            ? String(bd.bankName).trim()
+            : vendor.bankDetails?.bankName || '',
+        upiId:
+          bd.upiId !== undefined
+            ? String(bd.upiId).toLowerCase().trim()
+            : vendor.bankDetails?.upiId || '',
+        isVerified: false,
+      };
+    }
 
     await vendor.save();
 
@@ -345,12 +371,46 @@ router.put('/bank-details', protectVendor, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
 
+    const nextHolder =
+      accountHolderName !== undefined
+        ? String(accountHolderName).trim()
+        : vendor.bankDetails?.accountHolderName || '';
+    const nextAcc =
+      accountNumber !== undefined
+        ? String(accountNumber).trim()
+        : vendor.bankDetails?.accountNumber || '';
+    const nextIfsc =
+      ifscCode !== undefined
+        ? String(ifscCode).toUpperCase().trim()
+        : vendor.bankDetails?.ifscCode || '';
+    const nextBankName =
+      bankName !== undefined
+        ? String(bankName).trim()
+        : vendor.bankDetails?.bankName || '';
+    const nextUpi =
+      upiId !== undefined
+        ? String(upiId).toLowerCase().trim()
+        : vendor.bankDetails?.upiId || '';
+
+    if (!nextAcc && !nextUpi) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide either Bank Account Number or UPI ID',
+      });
+    }
+    if (nextAcc && nextIfsc.length !== 11) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid 11-character IFSC Code',
+      });
+    }
+
     vendor.bankDetails = {
-      accountHolderName: accountHolderName || vendor.bankDetails?.accountHolderName || '',
-      accountNumber: accountNumber || vendor.bankDetails?.accountNumber || '',
-      ifscCode: ifscCode ? ifscCode.toUpperCase().trim() : vendor.bankDetails?.ifscCode || '',
-      bankName: bankName || vendor.bankDetails?.bankName || '',
-      upiId: upiId ? upiId.toLowerCase().trim() : vendor.bankDetails?.upiId || '',
+      accountHolderName: nextHolder,
+      accountNumber: nextAcc,
+      ifscCode: nextIfsc,
+      bankName: nextBankName,
+      upiId: nextUpi,
       isVerified: false, // will be verified by admin
     };
 
@@ -360,6 +420,7 @@ router.put('/bank-details', protectVendor, async (req, res) => {
       success: true,
       message: 'Bank details saved successfully! Verification pending by admin.',
       bankDetails: vendor.bankDetails,
+      vendor,
     });
   } catch (error) {
     console.error('[Update Bank Details Error]:', error);

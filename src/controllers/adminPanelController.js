@@ -453,6 +453,16 @@ const createVendor = async (req, res) => {
         ? Math.min(5, Math.max(1, Number(rating)))
         : 4;
 
+    const rawBank = req.body.bankDetails && typeof req.body.bankDetails === 'object' ? req.body.bankDetails : {};
+    const bankDetails = {
+      accountHolderName: String(rawBank.accountHolderName ?? req.body.accountHolderName ?? '').trim(),
+      accountNumber: String(rawBank.accountNumber ?? req.body.accountNumber ?? req.body.bankAccountNumber ?? '').trim(),
+      ifscCode: String(rawBank.ifscCode ?? req.body.ifscCode ?? req.body.bankIfscCode ?? '').trim().toUpperCase(),
+      bankName: String(rawBank.bankName ?? req.body.bankName ?? '').trim(),
+      upiId: String(rawBank.upiId ?? req.body.upiId ?? '').trim().toLowerCase(),
+      isVerified: Boolean(rawBank.isVerified || false),
+    };
+
     const newVendor = await Vendor.create({
       ownerFullName,
       mobileNumber,
@@ -478,6 +488,7 @@ const createVendor = async (req, res) => {
       aadhaarNumber: aadhaarNumber || '',
       panNumber: panNumber || '',
       gstNumber: gstNumber || '',
+      bankDetails,
       freeDeliveryKm: freeDeliveryKm ? Number(freeDeliveryKm) : 5,
       perKmCharge: perKmCharge ? Number(perKmCharge) : 15,
       status: status || 'Pending',
@@ -489,6 +500,54 @@ const createVendor = async (req, res) => {
       success: true,
       message: 'Vendor created successfully',
       vendor: newVendor,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const updateVendorBankDetails = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const vendor = await Vendor.findById(id);
+    if (!vendor) {
+      return res.status(404).json({ success: false, message: 'Vendor not found' });
+    }
+
+    const { accountHolderName, accountNumber, ifscCode, bankName, upiId, isVerified } = req.body;
+    vendor.bankDetails = {
+      accountHolderName:
+        accountHolderName !== undefined
+          ? String(accountHolderName).trim()
+          : vendor.bankDetails?.accountHolderName || '',
+      accountNumber:
+        accountNumber !== undefined
+          ? String(accountNumber).trim()
+          : vendor.bankDetails?.accountNumber || '',
+      ifscCode:
+        ifscCode !== undefined
+          ? String(ifscCode).toUpperCase().trim()
+          : vendor.bankDetails?.ifscCode || '',
+      bankName:
+        bankName !== undefined
+          ? String(bankName).trim()
+          : vendor.bankDetails?.bankName || '',
+      upiId:
+        upiId !== undefined
+          ? String(upiId).toLowerCase().trim()
+          : vendor.bankDetails?.upiId || '',
+      isVerified:
+        isVerified !== undefined
+          ? Boolean(isVerified)
+          : Boolean(vendor.bankDetails?.isVerified || false),
+    };
+
+    await vendor.save();
+    return res.status(200).json({
+      success: true,
+      message: 'Vendor bank details updated successfully',
+      vendor,
+      bankDetails: vendor.bankDetails,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2015,6 +2074,7 @@ module.exports = {
   getVendors,
   createVendor,
   updateVendorStatus,
+  updateVendorBankDetails,
   deleteVendor,
   getVendorDetail360,
   getOrders,

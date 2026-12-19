@@ -10,6 +10,7 @@ const {
   getVendors,
   createVendor,
   updateVendorStatus,
+  updateVendorBankDetails,
   deleteVendor,
   getVendorDetail360,
   getOrders,
@@ -77,6 +78,7 @@ router.get('/vendors', getVendors);
 router.get('/vendors/:id/detail360', getVendorDetail360);
 router.post('/vendors', createVendor);
 router.put('/vendors/:id/status', updateVendorStatus);
+router.put('/vendors/:id/bank-details', updateVendorBankDetails);
 router.delete('/vendors/:id', deleteVendor);
 
 // Orders

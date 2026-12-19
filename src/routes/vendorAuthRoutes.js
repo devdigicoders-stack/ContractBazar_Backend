@@ -16,6 +16,32 @@ const generateVendorToken = (id) => {
   );
 };
 
+const normalizeBankDetailsPayload = (body = {}, existing = {}) => {
+  const nested = body.bankDetails && typeof body.bankDetails === 'object' ? body.bankDetails : {};
+  const hasKey = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+  const pick = (nestedKey, flatKeys, fallback = '') => {
+    if (hasKey(nested, nestedKey) && nested[nestedKey] !== undefined) {
+      return String(nested[nestedKey] ?? '').trim();
+    }
+    for (const fk of flatKeys) {
+      if (hasKey(body, fk) && body[fk] !== undefined) {
+        return String(body[fk] ?? '').trim();
+      }
+    }
+    return existing[nestedKey] ? String(existing[nestedKey]).trim() : fallback;
+  };
+
+  return {
+    accountHolderName: pick('accountHolderName', ['accountHolderName', 'bankAccountHolderName']),
+    accountNumber: pick('accountNumber', ['accountNumber', 'bankAccountNumber']),
+    ifscCode: pick('ifscCode', ['ifscCode', 'bankIfscCode']).toUpperCase(),
+    bankName: pick('bankName', ['bankName']),
+    upiId: pick('upiId', ['upiId']).toLowerCase(),
+    isVerified: Boolean(existing.isVerified || false),
+  };
+};
+
 // In-memory or temporary OTP store (For production/SMS gateway, this sends via Fast2SMS/Twilio)
 // Standard demo OTP is 123456
 const otpStore = new Map();
@@ -205,6 +231,7 @@ router.post('/verify-otp-and-login', async (req, res) => {
         status: vendor.status,
         freeDeliveryKm: vendor.freeDeliveryKm,
         perKmCharge: vendor.perKmCharge,
+        bankDetails: vendor.bankDetails || {},
       },
     });
   } catch (error) {
@@ -275,6 +302,8 @@ router.post('/register', async (req, res) => {
       hashedPassword = await bcrypt.hash(password, salt);
     }
 
+    const normalizedBankDetails = normalizeBankDetailsPayload(req.body);
+
     const newVendor = await Vendor.create({
       ownerFullName: ownerFullName.trim(),
       mobileNumber: cleanPhone,
@@ -298,6 +327,7 @@ router.post('/register', async (req, res) => {
       panCardImg: panCardImg || '',
       gstNumber: gstNumber ? gstNumber.toString().trim() : '',
       shopProofDoc: shopProofDoc || '',
+      bankDetails: normalizedBankDetails,
       password: hashedPassword || undefined,
       status: 'Pending', // ALWAYS starts in Pending awaiting Super Admin approval
       rejectionReason: '',
@@ -316,6 +346,7 @@ router.post('/register', async (req, res) => {
         mobileNumber: newVendor.mobileNumber,
         businessName: newVendor.businessName,
         status: newVendor.status,
+        bankDetails: newVendor.bankDetails,
         rating: newVendor.rating,
         totalReviews: newVendor.totalReviews,
         createdAt: newVendor.createdAt,
@@ -410,6 +441,17 @@ router.put('/resubmit', async (req, res) => {
     if (gstNumber !== undefined) vendor.gstNumber = String(gstNumber).trim().toUpperCase();
     if (shopProofDoc !== undefined) vendor.shopProofDoc = shopProofDoc;
     if (Array.isArray(businessPhotos)) vendor.businessPhotos = businessPhotos;
+    if (
+      req.body.bankDetails !== undefined ||
+      req.body.accountNumber !== undefined ||
+      req.body.upiId !== undefined ||
+      req.body.ifscCode !== undefined
+    ) {
+      vendor.bankDetails = {
+        ...normalizeBankDetailsPayload(req.body, vendor.bankDetails || {}),
+        isVerified: false,
+      };
+    }
 
     vendor.status = 'Pending';
     vendor.rejectionReason = '';
