@@ -1,5 +1,6 @@
 const Category = require('../models/Category');
 const Vendor = require('../models/Vendor');
+const Product = require('../models/Product');
 const { ensureCommissionPolicySynced, isSteelOrCementText } = require('../utils/commissionHelper');
 
 // Initial default construction categories for Contract Bazar
@@ -66,20 +67,55 @@ const defaultConstructionCategories = [
 const getCategories = async (req, res) => {
   try {
     await ensureCommissionPolicySynced();
-    const categories = await Category.find().sort({ createdAt: -1 }).lean();
+    const [categories, allProducts] = await Promise.all([
+      Category.find().sort({ createdAt: -1 }).lean(),
+      Product.find()
+        .select('vendorId vendorName name categoryName brandName qualityGrade unit price discountPrice availableStock stockUnit inStock isActive image')
+        .sort({ name: 1, vendorName: 1 })
+        .lean(),
+    ]);
 
-    // Enhance each category with vendor count from Vendor model
+    // Enhance each category with vendor count and real materials under that category
     const categoriesWithCounts = await Promise.all(
       categories.map(async (cat) => {
-        const keyword = cat.name.split(' ')[0];
+        const catNameLower = String(cat.name || '').trim().toLowerCase();
+        const keyword = cat.name.split(' ')[0].trim();
+        const keywordLower = keyword.toLowerCase();
+
         const vendorCount = await Vendor.countDocuments({
-          businessCategories: { $regex: keyword, $options: 'i' },
+          businessCategories: { $regex: keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' },
         });
+
+        const matchedProducts = allProducts.filter((p) => {
+          const pCat = String(p.categoryName || '').trim().toLowerCase();
+          return pCat === catNameLower || (keywordLower && pCat.split(' ')[0] === keywordLower);
+        });
+
+        const activeProductsCount = matchedProducts.filter((p) => p.isActive !== false).length;
+
+        const materials = matchedProducts.map((p) => ({
+          _id: p._id,
+          name: p.name,
+          vendorId: p.vendorId,
+          vendorName: p.vendorName || 'Vendor',
+          brandName: p.brandName || '',
+          qualityGrade: p.qualityGrade || '',
+          unit: p.unit || 'Unit',
+          price: p.price ?? 0,
+          discountPrice: p.discountPrice ?? null,
+          availableStock: p.availableStock ?? 0,
+          stockUnit: p.stockUnit || p.unit || '',
+          inStock: p.inStock !== false,
+          isActive: p.isActive !== false,
+          image: p.image || '',
+        }));
 
         return {
           ...cat,
           totalVendors: vendorCount,
-          activeProducts: 0,
+          totalProducts: matchedProducts.length,
+          activeProducts: activeProductsCount,
+          materials,
         };
       })
     );
