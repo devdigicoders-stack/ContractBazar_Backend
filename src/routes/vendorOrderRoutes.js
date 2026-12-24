@@ -11,6 +11,28 @@ const { sendPushNotification } = require('../services/notificationService');
 
 // All routes here are isolated per logged-in vendor (req.vendor._id)
 
+// Hide customer personal details from vendor when order was cancelled by customer
+function sanitizeOrderForVendor(orderDoc) {
+  const obj = typeof orderDoc?.toObject === 'function' ? orderDoc.toObject() : { ...orderDoc };
+  const isCancelled =
+    obj.status === 'Cancelled' || obj.internalStatus === 'Cancelled';
+  const cancelledBy = String(obj.cancelledBy || '').trim().toLowerCase();
+  const cancelledByCustomer = isCancelled && (!cancelledBy || cancelledBy === 'customer');
+
+  if (cancelledByCustomer) {
+    obj.customer = 'Customer (Order Cancelled)';
+    obj.customerPhone = '';
+    obj.siteAddress = '';
+    obj.deliveryLandmark = '';
+    obj.deliveryOtp = '';
+    obj.customerId = null;
+    obj.customerPrivacyHidden = true;
+  } else {
+    obj.customerPrivacyHidden = false;
+  }
+  return obj;
+}
+
 // Helper to push timeline entry if not already present
 function addTimelineEntry(order, status, title, description) {
   if (!order.timeline) order.timeline = [];
@@ -101,11 +123,12 @@ router.get('/', protectVendor, async (req, res) => {
     }
 
     const orders = await Order.find(filter).sort({ createdAt: -1 });
+    const sanitizedOrders = orders.map(sanitizeOrderForVendor);
 
     return res.status(200).json({
       success: true,
-      count: orders.length,
-      orders,
+      count: sanitizedOrders.length,
+      orders: sanitizedOrders,
     });
   } catch (error) {
     console.error('[Vendor Get Orders Error]:', error);
@@ -138,11 +161,12 @@ router.get('/incoming', protectVendor, async (req, res) => {
     };
 
     const orders = await Order.find(filter).sort({ createdAt: -1 });
+    const sanitizedOrders = orders.map(sanitizeOrderForVendor);
 
     return res.status(200).json({
       success: true,
-      count: orders.length,
-      orders,
+      count: sanitizedOrders.length,
+      orders: sanitizedOrders,
     });
   } catch (error) {
     console.error('[Vendor Incoming Orders Error]:', error);
@@ -176,7 +200,7 @@ router.get('/:id', protectVendor, async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      order,
+      order: sanitizeOrderForVendor(order),
     });
   } catch (error) {
     console.error('[Vendor Get Order Details Error]:', error);
