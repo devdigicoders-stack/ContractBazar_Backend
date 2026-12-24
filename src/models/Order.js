@@ -182,6 +182,8 @@ const orderSchema = new mongoose.Schema(
         unit: { type: String, default: '' },
         price: { type: Number, default: 0 },
         quantity: { type: Number, default: 1 },
+        baseUnit: { type: String, default: '' },
+        baseQuantity: { type: Number, default: 1 },
       },
     ],
     customerRating: {

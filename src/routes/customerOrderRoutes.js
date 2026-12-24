@@ -184,6 +184,7 @@ router.post('/place', protectCustomer, async (req, res) => {
     if (Array.isArray(cartItems)) {
       for (const ci of cartItems) {
         const qty = Number(ci.quantity) || 1;
+        const baseQty = Number(ci.baseQuantity) || qty;
         const pid = ci.productId && mongoose.Types.ObjectId.isValid(ci.productId) ? ci.productId : null;
         let resolvedItemCat = ci.categoryName || '';
         if (pid) {
@@ -193,8 +194,8 @@ router.post('/place', protectCustomer, async (req, res) => {
               if (!resolvedItemCat && prod.categoryName) {
                 resolvedItemCat = prod.categoryName;
               }
-              if (qty > 0 && prod.availableStock != null) {
-                const nextStock = Math.max(0, Number(prod.availableStock) - qty);
+              if (baseQty > 0 && prod.availableStock != null) {
+                const nextStock = Math.max(0, Number(prod.availableStock) - baseQty);
                 prod.availableStock = nextStock;
                 if (nextStock <= 0) prod.inStock = false;
                 await prod.save();
@@ -209,6 +210,8 @@ router.post('/place', protectCustomer, async (req, res) => {
           unit: ci.unit || '',
           price: Number(ci.price) || 0,
           quantity: qty,
+          baseUnit: ci.baseUnit || '',
+          baseQuantity: baseQty,
         });
       }
     }
